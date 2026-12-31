@@ -1,0 +1,2286 @@
+diff --git a/vendor/github.com/containerd/containerd/v2/core/mount/fuse_unsupported.go b/vendor/github.com/containerd/containerd/v2/core/mount/fuse_unsupported.go
+--- a/vendor/github.com/containerd/containerd/v2/core/mount/fuse_unsupported.go
++++ b/vendor/github.com/containerd/containerd/v2/core/mount/fuse_unsupported.go
+@@ -1,4 +1,4 @@
+-//go:build !linux && !windows
++//go:build !linux && !windows && !aix
+ 
+ /*
+    Copyright The containerd Authors.
+diff --git a/vendor/github.com/containerd/containerd/v2/core/mount/mount_aix.go b/vendor/github.com/containerd/containerd/v2/core/mount/mount_aix.go
+new file mode 100644
+--- /dev/null
++++ b/vendor/github.com/containerd/containerd/v2/core/mount/mount_aix.go
+@@ -0,0 +1,195 @@
++//go:build aix
++
++/*
++   Copyright The containerd Authors.
++
++   Licensed under the Apache License, Version 2.0 (the "License");
++   you may not use this file except in compliance with the License.
++   You may obtain a copy of the License at
++
++       http://www.apache.org/licenses/LICENSE-2.0
++
++   Unless required by applicable law or agreed to in writing, software
++   distributed under the License is distributed on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++   See the License for the specific language governing permissions and
++   limitations under the License.
++*/
++
++package mount
++
++import (
++	"errors"
++	"fmt"
++	"os"
++	"os/exec"
++	"sort"
++	"strings"
++	"syscall"
++	"time"
++
++	"github.com/moby/sys/mountinfo"
++	"golang.org/x/sys/unix"
++)
++
++// mount performs a namefs bind mount on AIX.
++//
++// AIX has no Mount(2) wrapper in x/sys/unix. The shell equivalent is:
++//
++//	mount -v namefs [-o ro[,nosuid]] /src /dst
++//
++// The command can intermittently return ECHILD because of signal handling in
++// the shim (the same issue affects FreeBSD); we retry up to 10 times.
++func (m *Mount) mount(target string) error {
++	// Build the argument list: mount -v namefs [-o opt,...] <source> <target>
++	args := []string{"-v", "namefs"}
++	if len(m.Options) > 0 {
++		opts := m.Options[0]
++		for _, o := range m.Options[1:] {
++			opts += "," + o
++		}
++		args = append(args, "-o", opts)
++	}
++	args = append(args, m.Source, target)
++
++	const retriesOnECHILD = 10
++	for range retriesOnECHILD {
++		cmd := exec.Command("mount", args...)
++		out, err := cmd.CombinedOutput()
++		if err == nil {
++			return nil
++		}
++		if !errors.Is(err, unix.ECHILD) {
++			return fmt.Errorf("mount [%v] failed: %q: %w", args, string(out), err)
++		}
++		// ECHILD: we do not know if the mount completed. Check by stat.
++		isMounted, checkErr := mountinfo.Mounted(target)
++		if checkErr == nil && isMounted {
++			return nil
++		}
++	}
++	return fmt.Errorf("mount [%v] failed with ECHILD (retried %d times)", args, retriesOnECHILD)
++}
++
++// unmount unmounts a namefs mount point by running umount(8).
++//
++// umount(2) on AIX requires a block device and fails with ENOTBLK on namefs
++// mount points. umount(8) does work. We preserve the callers' expected errno
++// semantics: EINVAL when nothing is mounted there, retry on EBUSY.
++func unmount(target string, _ int) error {
++	for range 50 {
++		out, err := exec.Command("umount", target).CombinedOutput()
++		if err == nil {
++			return nil
++		}
++		// umount(8) exits with status 1. Inspect the output for known conditions.
++		outStr := string(out)
++		switch {
++		case isUmountNotMounted(outStr):
++			return unix.EINVAL
++		case isUmountBusy(outStr):
++			time.Sleep(50 * time.Millisecond)
++			continue
++		}
++		return fmt.Errorf("umount %s: %w\n%s", target, err, outStr)
++	}
++	return fmt.Errorf("failed to unmount target %s: %w", target, unix.EBUSY)
++}
++
++// isUmountNotMounted returns true when umount(8) reports that the path is not
++// a mount point. AIX 7.3 uses two different messages depending on context:
++//   - "0506-349 <path> is not a mount point." (historical)
++//   - "Could not find anything to unmount" (AIX 7.3 on a non-mounted path)
++func isUmountNotMounted(output string) bool {
++	return strings.Contains(output, "0506-349") ||
++		strings.Contains(output, "not a mount") ||
++		strings.Contains(output, "Could not find anything to unmount") ||
++		strings.Contains(output, "EINVAL")
++}
++
++// isUmountBusy returns true when umount(8) reports the filesystem is busy.
++func isUmountBusy(output string) bool {
++	return strings.Contains(output, "busy") || strings.Contains(output, "EBUSY")
++}
++
++// Unmount unmounts the given path. EINVAL (nothing mounted there) is silenced.
++func Unmount(target string, flags int) error {
++	if err := unmount(target, flags); err != nil && err != unix.EINVAL {
++		return err
++	}
++	return nil
++}
++
++// UnmountAll repeatedly unmounts the given mount point until EINVAL is returned
++// (nothing more to unmount). Noop for empty or non-existent paths.
++func UnmountAll(mount string, flags int) error {
++	if mount == "" {
++		return nil
++	}
++	if _, err := os.Stat(mount); os.IsNotExist(err) {
++		return nil
++	}
++
++	for {
++		if err := unmount(mount, flags); err != nil {
++			// EINVAL means nothing is mounted there — we are done.
++			if err == unix.EINVAL {
++				return nil
++			}
++			return err
++		}
++	}
++}
++
++// UnmountRecursive unmounts the target and all mounts underneath it, starting
++// with the deepest mount first.
++func UnmountRecursive(target string, flags int) error {
++	if target == "" {
++		return nil
++	}
++
++	target, err := CanonicalizePath(target)
++	if err != nil {
++		if os.IsNotExist(err) {
++			return nil
++		}
++		return err
++	}
++
++	mounts, err := mountinfo.GetMounts(mountinfo.PrefixFilter(target))
++	if err != nil {
++		return err
++	}
++
++	targetSet := make(map[string]struct{})
++	for _, m := range mounts {
++		targetSet[m.Mountpoint] = struct{}{}
++	}
++
++	var targets []string
++	for m := range targetSet {
++		targets = append(targets, m)
++	}
++
++	// Deepest mount first.
++	sort.SliceStable(targets, func(i, j int) bool {
++		return len(targets[i]) > len(targets[j])
++	})
++
++	for i, t := range targets {
++		if err := UnmountAll(t, flags); err != nil {
++			if i == len(targets)-1 {
++				return err
++			}
++		}
++	}
++	return nil
++}
++
++// isFUSE is a no-op on AIX; FUSE is not supported.
++func isFUSE(_ string) bool { return false }
++
++// unmountFUSE is a no-op on AIX.
++func unmountFUSE(_ string) error {
++	return syscall.ENOSYS
++}
+diff --git a/vendor/github.com/containerd/containerd/v2/core/mount/mount_unix.go b/vendor/github.com/containerd/containerd/v2/core/mount/mount_unix.go
+--- a/vendor/github.com/containerd/containerd/v2/core/mount/mount_unix.go
++++ b/vendor/github.com/containerd/containerd/v2/core/mount/mount_unix.go
+@@ -1,4 +1,4 @@
+-//go:build !windows && !openbsd
++//go:build !windows && !openbsd && !aix
+ 
+ /*
+    Copyright The containerd Authors.
+diff --git a/vendor/github.com/containerd/containerd/v2/defaults/defaults_aix.go b/vendor/github.com/containerd/containerd/v2/defaults/defaults_aix.go
+new file mode 100644
+--- /dev/null
++++ b/vendor/github.com/containerd/containerd/v2/defaults/defaults_aix.go
+@@ -0,0 +1,39 @@
++//go:build aix
++
++/*
++   Copyright The containerd Authors.
++
++   Licensed under the Apache License, Version 2.0 (the "License");
++   you may not use this file except in compliance with the License.
++   You may obtain a copy of the License at
++
++       http://www.apache.org/licenses/LICENSE-2.0
++
++   Unless required by applicable law or agreed to in writing, software
++   distributed under the License is distributed on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++   See the License for the specific language governing permissions and
++   limitations under the License.
++*/
++
++package defaults
++
++const (
++	// DefaultAddress is the default unix socket address
++	DefaultAddress = "/var/run/containerd/containerd.sock"
++	// DefaultDebugAddress is the default unix socket address for pprof data
++	DefaultDebugAddress = "/var/run/containerd/debug.sock"
++	// DefaultFIFODir is the default location used by client-side cio library
++	// to store FIFOs.
++	DefaultFIFODir = "/var/run/containerd/fifo"
++	// DefaultSnapshotter is the default snapshotter for AIX.
++	DefaultSnapshotter = "native"
++	// DefaultStateDir is the default location used by containerd to store
++	// transient data
++	DefaultStateDir = "/var/run/containerd"
++	// DefaultDiffer is the default differ for AIX.
++	DefaultDiffer = "walking"
++	// DefaultRuntime is the default AIX runtime for running containers.
++	// Uses the WPAR-based shim (containerd-shim-wpar-v1).
++	DefaultRuntime = "io.containerd.wpar.v1"
++)
+diff --git a/vendor/github.com/containerd/containerd/v2/defaults/defaults_unix_other.go b/vendor/github.com/containerd/containerd/v2/defaults/defaults_unix_other.go
+--- a/vendor/github.com/containerd/containerd/v2/defaults/defaults_unix_other.go
++++ b/vendor/github.com/containerd/containerd/v2/defaults/defaults_unix_other.go
+@@ -1,4 +1,4 @@
+-//go:build unix && !linux && !darwin
++//go:build unix && !linux && !darwin && !aix
+ 
+ /*
+    Copyright The containerd Authors.
+diff --git a/vendor/github.com/containerd/containerd/v2/pkg/archive/link_aix.go b/vendor/github.com/containerd/containerd/v2/pkg/archive/link_aix.go
+new file mode 100644
+--- /dev/null
++++ b/vendor/github.com/containerd/containerd/v2/pkg/archive/link_aix.go
+@@ -0,0 +1,52 @@
++//go:build aix
++
++/*
++   Copyright The containerd Authors.
++
++   Licensed under the Apache License, Version 2.0 (the "License");
++   you may not use this file except in compliance with the License.
++   You may obtain a copy of the License at
++
++       http://www.apache.org/licenses/LICENSE-2.0
++
++   Unless required by applicable law or agreed to in writing, software
++   distributed under the License is distributed on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++   See the License for the specific language governing permissions and
++   limitations under the License.
++*/
++
++package archive
++
++import (
++	"os"
++)
++
++// link creates a hard link from oldname to newname.
++//
++// On AIX, link(2) follows symlinks: os.Link(symlink, new) creates a hard link
++// to the symlink's target, not to the symlink itself.  This means a layer that
++// carries a symlink pointing outside the extraction root, followed by a hard
++// link to that symlink, would create a hard link to an external file — allowing
++// later layer entries to modify it.
++//
++// We work around this by lstat-ing the source.  If it is a symlink, we
++// recreate it with Readlink + Symlink rather than hard-linking it, which
++// preserves the extraction semantics without following the symlink target.
++func link(oldname, newname string) error {
++	fi, err := os.Lstat(oldname)
++	if err != nil {
++		return &os.LinkError{Op: "link", Old: oldname, New: newname, Err: err}
++	}
++	if fi.Mode()&os.ModeSymlink != 0 {
++		// oldname is a symlink — recreate rather than hard-link (which would
++		// follow it on AIX, potentially escaping the extraction root).
++		target, err := os.Readlink(oldname)
++		if err != nil {
++			return &os.LinkError{Op: "link", Old: oldname, New: newname, Err: err}
++		}
++		return os.Symlink(target, newname)
++	}
++	// Regular file or other non-symlink: os.Link is safe.
++	return os.Link(oldname, newname)
++}
+diff --git a/vendor/github.com/containerd/containerd/v2/pkg/archive/link_default.go b/vendor/github.com/containerd/containerd/v2/pkg/archive/link_default.go
+--- a/vendor/github.com/containerd/containerd/v2/pkg/archive/link_default.go
++++ b/vendor/github.com/containerd/containerd/v2/pkg/archive/link_default.go
+@@ -1,4 +1,4 @@
+-//go:build !freebsd
++//go:build !freebsd && !aix
+ 
+ /*
+    Copyright The containerd Authors.
+diff --git a/vendor/github.com/containerd/containerd/v2/pkg/archive/tar_aix.go b/vendor/github.com/containerd/containerd/v2/pkg/archive/tar_aix.go
+new file mode 100644
+--- /dev/null
++++ b/vendor/github.com/containerd/containerd/v2/pkg/archive/tar_aix.go
+@@ -0,0 +1,210 @@
++//go:build aix
++
++/*
++   Copyright The containerd Authors.
++
++   Licensed under the Apache License, Version 2.0 (the "License");
++   you may not use this file except in compliance with the License.
++   You may obtain a copy of the License at
++
++       http://www.apache.org/licenses/LICENSE-2.0
++
++   Unless required by applicable law or agreed to in writing, software
++   distributed under the License is distributed on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++   See the License for the specific language governing permissions and
++   limitations under the License.
++*/
++
++package archive
++
++import (
++	"archive/tar"
++	"errors"
++	"fmt"
++	"math"
++	"os"
++	"strings"
++	"syscall"
++
++	"github.com/containerd/continuity/fs"
++	"github.com/containerd/continuity/sysx"
++	"github.com/moby/sys/userns"
++	"golang.org/x/sys/unix"
++)
++
++func chmodTarEntry(perm os.FileMode) os.FileMode {
++	return perm
++}
++
++func setHeaderForSpecialDevice(hdr *tar.Header, name string, fi os.FileInfo) error {
++	s, ok := fi.Sys().(*syscall.Stat_t)
++	if !ok {
++		return errors.New("unsupported stat type")
++	}
++
++	rdev := uint64(s.Rdev)
++
++	if s.Mode&syscall.S_IFBLK != 0 ||
++		s.Mode&syscall.S_IFCHR != 0 {
++		hdr.Devmajor = int64(unix.Major(rdev))
++		hdr.Devminor = int64(unix.Minor(rdev))
++	}
++
++	return nil
++}
++
++func open(p string) (*os.File, error) {
++	return os.Open(p)
++}
++
++func openFile(name string, flag int, perm os.FileMode) (*os.File, error) {
++	f, err := os.OpenFile(name, flag, perm)
++	if err != nil {
++		return nil, err
++	}
++	// Call chmod to avoid permission mask
++	if err := f.Chmod(perm); err != nil {
++		f.Close()
++		return nil, err
++	}
++	return f, err
++}
++
++func mkdir(path string, perm os.FileMode) error {
++	if err := os.Mkdir(path, perm); err != nil {
++		return err
++	}
++	return os.Chmod(path, perm)
++}
++
++func skipFile(hdr *tar.Header) bool {
++	switch hdr.Typeflag {
++	case tar.TypeBlock, tar.TypeChar:
++		return userns.RunningInUserNS()
++	default:
++		return false
++	}
++}
++
++// handleTarTypeBlockCharFifo handles Block, Char and Fifo tar header types.
++func handleTarTypeBlockCharFifo(hdr *tar.Header, path string) error {
++	mode := uint32(hdr.Mode & 07777)
++	switch hdr.Typeflag {
++	case tar.TypeBlock:
++		mode |= unix.S_IFBLK
++	case tar.TypeChar:
++		mode |= unix.S_IFCHR
++	case tar.TypeFifo:
++		mode |= unix.S_IFIFO
++	}
++
++	if hdr.Devmajor < 0 || hdr.Devmajor > math.MaxUint32 ||
++		hdr.Devminor < 0 || hdr.Devminor > math.MaxUint32 {
++		return fmt.Errorf("device number %d:%d for %q out of range: %w", hdr.Devmajor, hdr.Devminor, hdr.Name, errInvalidArchive)
++	}
++
++	return mknod(path, mode, unix.Mkdev(uint32(hdr.Devmajor), uint32(hdr.Devminor)))
++}
++
++// mknod wraps unix.Mknod and casts dev to int.
++func mknod(path string, mode uint32, dev uint64) error {
++	return unix.Mknod(path, mode, int(dev))
++}
++
++// lsetxattrCreate sets an xattr, ignoring ENOTSUP and EEXIST.
++// AIX does not expose unix.XATTR_CREATE; we call sysx.LSetxattr with flags=0.
++func lsetxattrCreate(link string, attr string, data []byte) error {
++	err := sysx.LSetxattr(link, attr, data, 0)
++	if err == unix.ENOTSUP || err == sysx.ENODATA {
++		return nil
++	}
++	return err
++}
++
++// lchmod changes the mode of a file, skipping symlinks.
++func lchmod(path string, mode os.FileMode) error {
++	fi, err := os.Lstat(path)
++	if err != nil {
++		return err
++	}
++	if fi.Mode()&os.ModeSymlink == 0 {
++		if err := os.Chmod(path, mode); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++func getxattr(path, attr string) ([]byte, error) {
++	b, err := sysx.LGetxattr(path, attr)
++	if err == unix.ENOTSUP || err == sysx.ENODATA {
++		return nil, nil
++	}
++	return b, err
++}
++
++func setxattr(path, key, value string) error {
++	if strings.HasPrefix(key, "trusted.") {
++		return fmt.Errorf("admin attributes from archive not supported: %w", unix.ENOTSUP)
++	}
++	return sysx.LSetxattr(path, key, []byte(value), 0)
++}
++
++func copyDirInfo(fi os.FileInfo, path string) error {
++	st := fi.Sys().(*syscall.Stat_t)
++	if err := os.Lchown(path, int(st.Uid), int(st.Gid)); err != nil {
++		if os.IsPermission(err) {
++			if dstStat, err2 := os.Lstat(path); err2 == nil {
++				st2 := dstStat.Sys().(*syscall.Stat_t)
++				if st.Uid == st2.Uid && st.Gid == st2.Gid {
++					err = nil
++				}
++			}
++		}
++		if err != nil {
++			return fmt.Errorf("failed to chown %s: %w", path, err)
++		}
++	}
++
++	if err := os.Chmod(path, fi.Mode()); err != nil {
++		return fmt.Errorf("failed to chmod %s: %w", path, err)
++	}
++
++	timespec := []unix.Timespec{
++		unix.NsecToTimespec(syscall.TimespecToNsec(fs.StatAtime(st))),
++		unix.NsecToTimespec(syscall.TimespecToNsec(fs.StatMtime(st))),
++	}
++	if err := unix.UtimesNanoAt(unix.AT_FDCWD, path, timespec, unix.AT_SYMLINK_NOFOLLOW); err != nil {
++		return fmt.Errorf("failed to utime %s: %w", path, err)
++	}
++
++	return nil
++}
++
++func copyUpXAttrs(dst, src string) error {
++	xattrKeys, err := sysx.LListxattr(src)
++	if err != nil {
++		if err == unix.ENOTSUP || err == sysx.ENODATA {
++			return nil
++		}
++		return fmt.Errorf("failed to list xattrs on %s: %w", src, err)
++	}
++	for _, xattr := range xattrKeys {
++		if strings.HasPrefix(xattr, "trusted.") {
++			continue
++		}
++		data, err := sysx.LGetxattr(src, xattr)
++		if err != nil {
++			if err == unix.ENOTSUP || err == sysx.ENODATA {
++				continue
++			}
++			return fmt.Errorf("failed to get xattr %q on %s: %w", xattr, src, err)
++		}
++		if err := lsetxattrCreate(dst, xattr, data); err != nil {
++			return fmt.Errorf("failed to set xattr %q on %s: %w", xattr, dst, err)
++		}
++	}
++
++	return nil
++}
+diff --git a/vendor/github.com/containerd/containerd/v2/pkg/archive/tar_mostunix.go b/vendor/github.com/containerd/containerd/v2/pkg/archive/tar_mostunix.go
+--- a/vendor/github.com/containerd/containerd/v2/pkg/archive/tar_mostunix.go
++++ b/vendor/github.com/containerd/containerd/v2/pkg/archive/tar_mostunix.go
+@@ -1,4 +1,4 @@
+-//go:build !windows && !freebsd
++//go:build !windows && !freebsd && !aix
+ 
+ /*
+    Copyright The containerd Authors.
+diff --git a/vendor/github.com/containerd/containerd/v2/pkg/archive/tar_unix.go b/vendor/github.com/containerd/containerd/v2/pkg/archive/tar_unix.go
+--- a/vendor/github.com/containerd/containerd/v2/pkg/archive/tar_unix.go
++++ b/vendor/github.com/containerd/containerd/v2/pkg/archive/tar_unix.go
+@@ -1,4 +1,4 @@
+-//go:build !windows
++//go:build !windows && !aix
+ 
+ /*
+    Copyright The containerd Authors.
+diff --git a/vendor/github.com/containerd/continuity/fs/copy_aix.go b/vendor/github.com/containerd/continuity/fs/copy_aix.go
+new file mode 100644
+--- /dev/null
++++ b/vendor/github.com/containerd/continuity/fs/copy_aix.go
+@@ -0,0 +1,96 @@
++//go:build aix
++
++// Copyright The containerd Authors.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package fs
++
++import (
++	"errors"
++	"fmt"
++	"os"
++	"syscall"
++
++	"github.com/containerd/continuity/sysx"
++	"golang.org/x/sys/unix"
++)
++
++func copyFileInfo(fi os.FileInfo, src, name string) error {
++	st := fi.Sys().(*syscall.Stat_t)
++	if err := os.Lchown(name, int(st.Uid), int(st.Gid)); err != nil {
++		if os.IsPermission(err) {
++			if dstStat, err2 := os.Lstat(name); err2 == nil {
++				st2 := dstStat.Sys().(*syscall.Stat_t)
++				if st.Uid == st2.Uid && st.Gid == st2.Gid {
++					err = nil
++				}
++			}
++		}
++		if err != nil {
++			return fmt.Errorf("failed to chown %s: %w", name, err)
++		}
++	}
++
++	if (fi.Mode() & os.ModeSymlink) != os.ModeSymlink {
++		if err := os.Chmod(name, fi.Mode()); err != nil {
++			return fmt.Errorf("failed to chmod %s: %w", name, err)
++		}
++	}
++
++	if err := utimesNano(name, StatAtime(st), StatMtime(st)); err != nil {
++		return fmt.Errorf("failed to utime %s: %w", name, err)
++	}
++
++	return nil
++}
++
++func copyXAttrs(dst, src string, excludes map[string]struct{}, errorHandler XAttrErrorHandler) error {
++	xattrKeys, err := sysx.LListxattr(src)
++	if err != nil {
++		if errors.Is(err, unix.ENOTSUP) {
++			return nil
++		}
++		e := fmt.Errorf("failed to list xattrs on %s: %w", src, err)
++		if errorHandler != nil {
++			e = errorHandler(dst, src, "", e)
++		}
++		return e
++	}
++	for _, xattr := range xattrKeys {
++		if _, exclude := excludes[xattr]; exclude {
++			continue
++		}
++		data, err := sysx.LGetxattr(src, xattr)
++		if err != nil {
++			e := fmt.Errorf("failed to get xattr %q on %s: %w", xattr, src, err)
++			if errorHandler != nil {
++				if e = errorHandler(dst, src, xattr, e); e == nil {
++					continue
++				}
++			}
++			return e
++		}
++		if err := sysx.LSetxattr(dst, xattr, data, 0); err != nil {
++			e := fmt.Errorf("failed to set xattr %q on %s: %w", xattr, dst, err)
++			if errorHandler != nil {
++				if e = errorHandler(dst, src, xattr, e); e == nil {
++					continue
++				}
++			}
++			return e
++		}
++	}
++
++	return nil
++}
+diff --git a/vendor/github.com/containerd/continuity/fs/copy_irregular_aix.go b/vendor/github.com/containerd/continuity/fs/copy_irregular_aix.go
+new file mode 100644
+--- /dev/null
++++ b/vendor/github.com/containerd/continuity/fs/copy_irregular_aix.go
+@@ -0,0 +1,39 @@
++//go:build aix
++
++// Copyright The containerd Authors.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package fs
++
++import (
++	"fmt"
++	"os"
++	"syscall"
++
++	"golang.org/x/sys/unix"
++)
++
++// copyIrregular covers devices, pipes, and sockets.
++// On AIX, syscall.Mknod is not available; use unix.Mknod instead.
++func copyIrregular(dst string, fi os.FileInfo) error {
++	st, ok := fi.Sys().(*syscall.Stat_t)
++	if !ok {
++		return fmt.Errorf("unsupported stat type: %s: %v", dst, fi.Mode())
++	}
++	var rDev int
++	if fi.Mode()&os.ModeDevice == os.ModeDevice {
++		rDev = int(st.Rdev)
++	}
++	return unix.Mknod(dst, st.Mode, rDev)
++}
+diff --git a/vendor/github.com/containerd/continuity/fs/copy_irregular_unix.go b/vendor/github.com/containerd/continuity/fs/copy_irregular_unix.go
+--- a/vendor/github.com/containerd/continuity/fs/copy_irregular_unix.go
++++ b/vendor/github.com/containerd/continuity/fs/copy_irregular_unix.go
+@@ -1,4 +1,4 @@
+-//go:build !windows && !freebsd
++//go:build !windows && !freebsd && !aix
+ 
+ /*
+    Copyright The containerd Authors.
+diff --git a/vendor/github.com/containerd/continuity/fs/stat_aix.go b/vendor/github.com/containerd/continuity/fs/stat_aix.go
+new file mode 100644
+--- /dev/null
++++ b/vendor/github.com/containerd/continuity/fs/stat_aix.go
+@@ -0,0 +1,74 @@
++//go:build aix
++
++// Copyright The containerd Authors.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package fs
++
++import (
++	"fmt"
++	"io/fs"
++	"syscall"
++	"time"
++)
++
++// stTimespecToTimespec converts AIX StTimespec_t to syscall.Timespec.
++func stTimespecToTimespec(ts syscall.StTimespec_t) syscall.Timespec {
++	return syscall.Timespec{Sec: ts.Sec, Nsec: int64(ts.Nsec)}
++}
++
++func Atime(st fs.FileInfo) (time.Time, error) {
++	stSys, ok := st.Sys().(*syscall.Stat_t)
++	if !ok {
++		return time.Time{}, fmt.Errorf("expected st.Sys() to be *syscall.Stat_t, got %T", st.Sys())
++	}
++	return time.Unix(stSys.Atim.Unix()), nil
++}
++
++func Ctime(st fs.FileInfo) (time.Time, error) {
++	stSys, ok := st.Sys().(*syscall.Stat_t)
++	if !ok {
++		return time.Time{}, fmt.Errorf("expected st.Sys() to be *syscall.Stat_t, got %T", st.Sys())
++	}
++	return time.Unix(stSys.Ctim.Unix()), nil
++}
++
++func Mtime(st fs.FileInfo) (time.Time, error) {
++	stSys, ok := st.Sys().(*syscall.Stat_t)
++	if !ok {
++		return time.Time{}, fmt.Errorf("expected st.Sys() to be *syscall.Stat_t, got %T", st.Sys())
++	}
++	return time.Unix(stSys.Mtim.Unix()), nil
++}
++
++// StatAtime returns the Atim as syscall.Timespec
++func StatAtime(st *syscall.Stat_t) syscall.Timespec {
++	return stTimespecToTimespec(st.Atim)
++}
++
++// StatCtime returns the Ctim as syscall.Timespec
++func StatCtime(st *syscall.Stat_t) syscall.Timespec {
++	return stTimespecToTimespec(st.Ctim)
++}
++
++// StatMtime returns the Mtim as syscall.Timespec
++func StatMtime(st *syscall.Stat_t) syscall.Timespec {
++	return stTimespecToTimespec(st.Mtim)
++}
++
++// StatATimeAsTime returns st.Atim as a time.Time
++func StatATimeAsTime(st *syscall.Stat_t) time.Time {
++	sec, nsec := st.Atim.Unix()
++	return time.Unix(sec, nsec)
++}
+diff --git a/vendor/github.com/containerd/fifo/fifo.go b/vendor/github.com/containerd/fifo/fifo.go
+--- a/vendor/github.com/containerd/fifo/fifo.go
++++ b/vendor/github.com/containerd/fifo/fifo.go
+@@ -1,4 +1,4 @@
+-//go:build !windows
++//go:build !windows && !aix
+ 
+ /*
+    Copyright The containerd Authors.
+diff --git a/vendor/github.com/containerd/fifo/fifo_aix.go b/vendor/github.com/containerd/fifo/fifo_aix.go
+new file mode 100644
+--- /dev/null
++++ b/vendor/github.com/containerd/fifo/fifo_aix.go
+@@ -0,0 +1,261 @@
++//go:build aix
++
++// Copyright The containerd Authors.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package fifo
++
++import (
++	"context"
++	"fmt"
++	"io"
++	"os"
++	"runtime"
++	"sync"
++	"syscall"
++
++	"golang.org/x/sys/unix"
++)
++
++type fifo struct {
++	flag        int
++	opened      chan struct{}
++	closed      chan struct{}
++	closing     chan struct{}
++	err         error
++	file        *os.File
++	closingOnce sync.Once // close has been called
++	closedOnce  sync.Once // fifo is closed
++	handle      *handle
++}
++
++var leakCheckWg *sync.WaitGroup
++
++// OpenFifoDup2 is same as OpenFifo, but additionally creates a copy of the FIFO file descriptor with dup2 syscall.
++func OpenFifoDup2(ctx context.Context, fn string, flag int, perm os.FileMode, fd int) (io.ReadWriteCloser, error) {
++	f, err := openFifo(ctx, fn, flag, perm)
++	if err != nil {
++		return nil, fmt.Errorf("fifo error: %w", err)
++	}
++
++	if err := unix.Dup2(int(f.file.Fd()), fd); err != nil {
++		_ = f.Close()
++		return nil, fmt.Errorf("dup2 error: %w", err)
++	}
++
++	return f, nil
++}
++
++// OpenFifo opens a fifo. Returns io.ReadWriteCloser.
++// Context can be used to cancel this function until open(2) has not returned.
++// Accepted flags:
++//   - syscall.O_CREAT - create new fifo if one doesn't exist
++//   - syscall.O_RDONLY - open fifo only from reader side
++//   - syscall.O_WRONLY - open fifo only from writer side
++//   - syscall.O_RDWR - open fifo from both sides, never block on syscall level
++//   - syscall.O_NONBLOCK - return io.ReadWriteCloser even if other side of the
++//     fifo isn't open. read/write will be connected after the actual fifo is
++//     open or after fifo is closed.
++func OpenFifo(ctx context.Context, fn string, flag int, perm os.FileMode) (io.ReadWriteCloser, error) {
++	fifo, err := openFifo(ctx, fn, flag, perm)
++	if fifo == nil {
++		return nil, err
++	}
++	return fifo, err
++}
++
++func openFifo(ctx context.Context, fn string, flag int, perm os.FileMode) (*fifo, error) {
++	if _, err := os.Stat(fn); err != nil {
++		if os.IsNotExist(err) && flag&syscall.O_CREAT != 0 {
++			// AIX does not expose syscall.Mkfifo; use unix.Mkfifo instead.
++			if err := unix.Mkfifo(fn, uint32(perm&os.ModePerm)); err != nil && !os.IsExist(err) {
++				return nil, fmt.Errorf("error creating fifo %v: %w", fn, err)
++			}
++		} else {
++			return nil, err
++		}
++	}
++
++	block := flag&syscall.O_NONBLOCK == 0 || flag&syscall.O_RDWR != 0
++
++	flag &= ^syscall.O_CREAT
++	flag &= ^syscall.O_NONBLOCK
++
++	h, err := getHandle(fn)
++	if err != nil {
++		return nil, err
++	}
++
++	f := &fifo{
++		handle:  h,
++		flag:    flag,
++		opened:  make(chan struct{}),
++		closed:  make(chan struct{}),
++		closing: make(chan struct{}),
++	}
++
++	wg := leakCheckWg
++	if wg != nil {
++		wg.Add(2)
++	}
++
++	go func() {
++		if wg != nil {
++			defer wg.Done()
++		}
++		select {
++		case <-ctx.Done():
++			select {
++			case <-f.opened:
++			default:
++				f.Close()
++			}
++		case <-f.opened:
++		case <-f.closed:
++		}
++	}()
++	go func() {
++		if wg != nil {
++			defer wg.Done()
++		}
++		var file *os.File
++		fn, err := h.Path()
++		if err == nil {
++			file, err = os.OpenFile(fn, flag, 0)
++		}
++		select {
++		case <-f.closing:
++			if err == nil {
++				select {
++				case <-ctx.Done():
++					err = ctx.Err()
++				default:
++					err = fmt.Errorf("fifo %v was closed before opening", h.Name())
++				}
++				if file != nil {
++					file.Close()
++				}
++			}
++		default:
++		}
++		if err != nil {
++			f.closedOnce.Do(func() {
++				f.err = err
++				close(f.closed)
++			})
++			return
++		}
++		f.file = file
++		close(f.opened)
++	}()
++	if block {
++		select {
++		case <-f.opened:
++		case <-f.closed:
++			return nil, f.err
++		}
++	}
++	return f, nil
++}
++
++// Read from a fifo to a byte array.
++func (f *fifo) Read(b []byte) (int, error) {
++	if f.flag&syscall.O_WRONLY > 0 {
++		return 0, ErrRdFrmWRONLY
++	}
++	select {
++	case <-f.opened:
++		return f.file.Read(b)
++	default:
++	}
++	select {
++	case <-f.opened:
++		return f.file.Read(b)
++	case <-f.closed:
++		return 0, ErrReadClosed
++	}
++}
++
++// Write from byte array to a fifo.
++func (f *fifo) Write(b []byte) (int, error) {
++	if f.flag&(syscall.O_WRONLY|syscall.O_RDWR) == 0 {
++		return 0, ErrWrToRDONLY
++	}
++	select {
++	case <-f.opened:
++		return f.file.Write(b)
++	default:
++	}
++	select {
++	case <-f.opened:
++		return f.file.Write(b)
++	case <-f.closed:
++		return 0, ErrWriteClosed
++	}
++}
++
++// Close the fifo. Next reads/writes will error. This method can also be used
++// before open(2) has returned and fifo was never opened.
++func (f *fifo) Close() (retErr error) {
++	for {
++		if f == nil {
++			return
++		}
++
++		select {
++		case <-f.closed:
++			f.handle.Close()
++			return
++		default:
++			select {
++			case <-f.opened:
++				f.closedOnce.Do(func() {
++					retErr = f.file.Close()
++					f.err = retErr
++					close(f.closed)
++				})
++			default:
++				if f.flag&syscall.O_RDWR != 0 {
++					runtime.Gosched()
++					break
++				}
++				f.closingOnce.Do(func() {
++					close(f.closing)
++				})
++				reverseMode := syscall.O_WRONLY
++				if f.flag&syscall.O_WRONLY > 0 {
++					reverseMode = syscall.O_RDONLY
++				}
++				fn, err := f.handle.Path()
++				select {
++				case <-f.closed:
++				default:
++					if err != nil {
++						f.closedOnce.Do(func() {
++							f.err = err
++							close(f.closed)
++						})
++						<-f.closed
++						break
++					}
++					f, err := os.OpenFile(fn, reverseMode|syscall.O_NONBLOCK, 0)
++					if err == nil {
++						f.Close()
++					}
++					runtime.Gosched()
++				}
++			}
++		}
++	}
++}
+diff --git a/vendor/github.com/go-git/go-billy/v5/osfs/os_aix.go b/vendor/github.com/go-git/go-billy/v5/osfs/os_aix.go
+new file mode 100644
+--- /dev/null
++++ b/vendor/github.com/go-git/go-billy/v5/osfs/os_aix.go
+@@ -0,0 +1,44 @@
++//go:build aix
++
++package osfs
++
++import (
++	"os"
++	"syscall"
++
++	"golang.org/x/sys/unix"
++)
++
++func (f *file) Lock() error {
++	f.m.Lock()
++	defer f.m.Unlock()
++
++	return fcntlLock(f.File.Fd(), unix.F_WRLCK)
++}
++
++func (f *file) Unlock() error {
++	f.m.Lock()
++	defer f.m.Unlock()
++
++	return fcntlLock(f.File.Fd(), unix.F_UNLCK)
++}
++
++// fcntlLock locks or unlocks the whole file. AIX has no flock(2); a POSIX record
++// lock is held by the process, not the descriptor, so it excludes other
++// processes but not other users of the file in this one.
++func fcntlLock(fd uintptr, typ int16) error {
++	return unix.FcntlFlock(fd, unix.F_SETLKW, &unix.Flock_t{Type: typ})
++}
++
++func rename(from, to string) error {
++	return os.Rename(from, to)
++}
++
++// umask sets umask to a new value, and returns a func which allows the
++// caller to reset it back to what it was originally.
++func umask(new int) func() {
++	old := syscall.Umask(new)
++	return func() {
++		syscall.Umask(old)
++	}
++}
+diff --git a/vendor/github.com/go-git/go-billy/v5/osfs/os_posix.go b/vendor/github.com/go-git/go-billy/v5/osfs/os_posix.go
+--- a/vendor/github.com/go-git/go-billy/v5/osfs/os_posix.go
++++ b/vendor/github.com/go-git/go-billy/v5/osfs/os_posix.go
+@@ -1,5 +1,5 @@
+-//go:build !plan9 && !windows && !wasm
+-// +build !plan9,!windows,!wasm
++//go:build !plan9 && !windows && !wasm && !aix
++// +build !plan9,!windows,!wasm,!aix
+ 
+ package osfs
+ 
+diff --git a/vendor/github.com/go-git/go-git/v5/worktree_aix.go b/vendor/github.com/go-git/go-git/v5/worktree_aix.go
+new file mode 100644
+--- /dev/null
++++ b/vendor/github.com/go-git/go-git/v5/worktree_aix.go
+@@ -0,0 +1,26 @@
++//go:build aix
++
++package git
++
++import (
++	"syscall"
++	"time"
++
++	"github.com/go-git/go-git/v5/plumbing/format/index"
++)
++
++func init() {
++	fillSystemInfo = func(e *index.Entry, sys interface{}) {
++		if os, ok := sys.(*syscall.Stat_t); ok {
++			e.CreatedAt = time.Unix(int64(os.Ctim.Sec), int64(os.Ctim.Nsec))
++			e.Dev = uint32(os.Dev)
++			e.Inode = uint32(os.Ino)
++			e.GID = os.Gid
++			e.UID = os.Uid
++		}
++	}
++}
++
++func isSymlinkWindowsNonAdmin(_ error) bool {
++	return false
++}
+diff --git a/vendor/github.com/moby/sys/mountinfo/mounted_unix.go b/vendor/github.com/moby/sys/mountinfo/mounted_unix.go
+--- a/vendor/github.com/moby/sys/mountinfo/mounted_unix.go
++++ b/vendor/github.com/moby/sys/mountinfo/mounted_unix.go
+@@ -1,4 +1,4 @@
+-//go:build linux || freebsd || openbsd || darwin
++//go:build linux || freebsd || openbsd || darwin || aix
+ 
+ package mountinfo
+ 
+diff --git a/vendor/github.com/moby/sys/mountinfo/mountinfo_aix.go b/vendor/github.com/moby/sys/mountinfo/mountinfo_aix.go
+new file mode 100644
+--- /dev/null
++++ b/vendor/github.com/moby/sys/mountinfo/mountinfo_aix.go
+@@ -0,0 +1,131 @@
++//go:build aix
++
++package mountinfo
++
++import (
++	"bufio"
++	"bytes"
++	"fmt"
++	"os/exec"
++	"strings"
++)
++
++// parseMountTable parses the AIX mount table by running /usr/sbin/mount and
++// applies the optional filter.
++//
++// AIX /usr/sbin/mount output (without arguments) looks like:
++//
++//	  node       mounted        mounted over  vfs       date        options
++//	-------- ---------------  ---------------  -------  --------  ---------------
++//	         /dev/hd4         /                jfs2     Jul  4 12:00   rw,log=/dev/hd8
++//	         /dev/hd1         /home            jfs2     Jul  4 12:00   rw,log=/dev/hd8
++//	host     /remote/path     /mnt/nfs         nfs      Jul  4 12:00   rw
++//
++// The "node" column is blank for local (non-NFS) mounts, and values longer
++// than their column header push subsequent fields to the right, making
++// fixed-column parsing unreliable for long mount points. We split on whitespace
++// instead (the only robust approach on AIX):
++//   - A line that starts with whitespace has no node entry.
++//   - The date is always three words (month day time); options follow.
++func parseMountTable(filter FilterFunc) ([]*Info, error) {
++	out, err := exec.Command("/usr/sbin/mount").Output()
++	if err != nil {
++		return nil, fmt.Errorf("mountinfo: /usr/sbin/mount: %w", err)
++	}
++	return parseMountOutput(out, filter)
++}
++
++// parseMountOutput is factored out for testability.
++//
++// Field layout after whitespace-splitting:
++//   - Line starts with whitespace (no NFS node):
++//     [0]=source  [1]=mountpoint  [2]=vfs  [3..5]=date  [6..]=options
++//   - Line starts with non-whitespace (NFS node present):
++//     [0]=node  [1]=source  [2]=mountpoint  [3]=vfs  [4..6]=date  [7..]=options
++func parseMountOutput(data []byte, filter FilterFunc) ([]*Info, error) {
++	scanner := bufio.NewScanner(bytes.NewReader(data))
++
++	// Skip the header line and the separator line of dashes.
++	if !scanner.Scan() || !scanner.Scan() {
++		return nil, nil
++	}
++
++	var infos []*Info
++	for scanner.Scan() {
++		line := scanner.Text()
++		if strings.TrimSpace(line) == "" {
++			continue
++		}
++
++		// Detect whether a node (NFS server) is present by checking whether
++		// the line starts with whitespace.
++		hasNode := len(line) > 0 && line[0] != ' ' && line[0] != '\t'
++
++		fields := strings.Fields(line)
++
++		// Minimum fields required: source, mountpoint, vfs, and 3 date words.
++		// With node: 7 fields minimum. Without node: 6 fields minimum.
++		minFields := 6
++		if hasNode {
++			minFields = 7
++		}
++		if len(fields) < minFields {
++			continue
++		}
++
++		var source, mountpoint, fstype string
++		var optionsIdx int
++		if hasNode {
++			// fields: [node, source, mountpoint, vfs, d1, d2, d3, options...]
++			source = fields[1]
++			mountpoint = fields[2]
++			fstype = fields[3]
++			optionsIdx = 7
++		} else {
++			// fields: [source, mountpoint, vfs, d1, d2, d3, options...]
++			source = fields[0]
++			mountpoint = fields[1]
++			fstype = fields[2]
++			optionsIdx = 6
++		}
++
++		var options string
++		if len(fields) > optionsIdx {
++			options = strings.Join(fields[optionsIdx:], ",")
++		}
++
++		if source == "" || mountpoint == "" {
++			continue
++		}
++
++		m := &Info{
++			Mountpoint: mountpoint,
++			FSType:     fstype,
++			Source:     source,
++			Options:    options,
++		}
++
++		var skip, stop bool
++		if filter != nil {
++			skip, stop = filter(m)
++		}
++		if !skip {
++			infos = append(infos, m)
++		}
++		if stop {
++			break
++		}
++	}
++	return infos, scanner.Err()
++}
++
++// mounted looks path up in the mount table. Comparing st_dev with the parent's,
++// as other platforms do, would miss namefs mounts of the same file system.
++func mounted(path string) (bool, error) {
++	path, err := normalizePath(path)
++	if err != nil {
++		return false, err
++	}
++	return mountedByMountinfo(path)
++}
++
+diff --git a/vendor/github.com/moby/sys/mountinfo/mountinfo_unsupported.go b/vendor/github.com/moby/sys/mountinfo/mountinfo_unsupported.go
+--- a/vendor/github.com/moby/sys/mountinfo/mountinfo_unsupported.go
++++ b/vendor/github.com/moby/sys/mountinfo/mountinfo_unsupported.go
+@@ -1,4 +1,4 @@
+-//go:build !windows && !linux && !freebsd && !openbsd && !darwin
++//go:build !windows && !linux && !freebsd && !openbsd && !darwin && !aix
+ 
+ package mountinfo
+ 
+diff --git a/vendor/github.com/moby/sys/signal/signal_aix.go b/vendor/github.com/moby/sys/signal/signal_aix.go
+new file mode 100644
+--- /dev/null
++++ b/vendor/github.com/moby/sys/signal/signal_aix.go
+@@ -0,0 +1,59 @@
++//go:build aix
++// +build aix
++
++package signal
++
++import (
++	"syscall"
++)
++
++// SignalMap is a map of AIX signals.
++//
++// SIGIOINT is deliberately excluded: on AIX it shares signal number 16 with
++// SIGURG, which Go uses as its internal goroutine-preemption signal. Including
++// it in the map would cause ctr to forward Go's preemption signal to the task
++// whenever SIGURG is delivered to the shim.
++var SignalMap = map[string]syscall.Signal{
++	"ABRT":     syscall.SIGABRT,
++	"AIO":      syscall.Signal(0x17), // SIGAIO / SIGIO / SIGPOLL / SIGPTY
++	"ALRM":     syscall.SIGALRM,
++	"BUS":      syscall.SIGBUS,
++	"CHLD":     syscall.SIGCHLD,
++	"CLD":      syscall.SIGCHLD, // alias
++	"CONT":     syscall.SIGCONT,
++	"DANGER":   syscall.Signal(0x21), // SIGDANGER – low paging space
++	"EMT":      syscall.SIGEMT,
++	"FPE":      syscall.SIGFPE,
++	"HUP":      syscall.SIGHUP,
++	"ILL":      syscall.SIGILL,
++	"INT":      syscall.SIGINT,
++	"IO":       syscall.Signal(0x17), // alias for SIGAIO
++	"KILL":     syscall.SIGKILL,
++	"MIGRATE":  syscall.Signal(0x23), // SIGMIGRATE
++	"MSG":      syscall.Signal(0x1b), // SIGMSG
++	"PIPE":     syscall.SIGPIPE,
++	"POLL":     syscall.Signal(0x17), // SIGPOLL alias
++	"PRE":      syscall.Signal(0x24), // SIGPRE
++	"PROF":     syscall.SIGPROF,
++	"PWR":      syscall.Signal(0x1d), // SIGPWR
++	"QUIT":     syscall.SIGQUIT,
++	"RECONFIG": syscall.Signal(0x3a), // SIGRECONFIG
++	"SEGV":     syscall.SIGSEGV,
++	"STOP":     syscall.SIGSTOP,
++	"SYS":      syscall.SIGSYS,
++	"TALRM":    syscall.Signal(0x26), // SIGTALRM
++	"TERM":     syscall.SIGTERM,
++	"TRAP":     syscall.SIGTRAP,
++	"TSTP":     syscall.SIGTSTP,
++	"TTIN":     syscall.SIGTTIN,
++	"TTOU":     syscall.SIGTTOU,
++	"URG":      syscall.Signal(0x10), // SIGURG
++	"USR1":     syscall.SIGUSR1,
++	"USR2":     syscall.SIGUSR2,
++	"VIRT":     syscall.Signal(0x25), // SIGVIRT
++	"VTALRM":   syscall.SIGVTALRM,
++	"WAITING":  syscall.Signal(0x27), // SIGWAITING
++	"WINCH":    syscall.Signal(0x1c), // SIGWINCH
++	"XCPU":     syscall.SIGXCPU,
++	"XFSZ":     syscall.SIGXFSZ,
++}
+diff --git a/vendor/github.com/moby/sys/signal/signal_unsupported.go b/vendor/github.com/moby/sys/signal/signal_unsupported.go
+--- a/vendor/github.com/moby/sys/signal/signal_unsupported.go
++++ b/vendor/github.com/moby/sys/signal/signal_unsupported.go
+@@ -1,5 +1,5 @@
+-//go:build !linux && !darwin && !freebsd && !windows
+-// +build !linux,!darwin,!freebsd,!windows
++//go:build !linux && !darwin && !freebsd && !windows && !aix
++// +build !linux,!darwin,!freebsd,!windows,!aix
+ 
+ package signal
+ 
+diff --git a/vendor/github.com/moby/sys/user/lookup_aix.go b/vendor/github.com/moby/sys/user/lookup_aix.go
+new file mode 100644
+--- /dev/null
++++ b/vendor/github.com/moby/sys/user/lookup_aix.go
+@@ -0,0 +1,144 @@
++//go:build aix
++
++package user
++
++import (
++	"io"
++	"os"
++	"strconv"
++
++	"golang.org/x/sys/unix"
++)
++
++// Unix-specific path to the passwd and group formatted files.
++const (
++	unixPasswdPath = "/etc/passwd"
++	unixGroupPath  = "/etc/group"
++)
++
++// LookupUser looks up a user by their username in /etc/passwd. If the user
++// cannot be found (or there is no /etc/passwd file on the filesystem), then
++// LookupUser returns an error.
++func LookupUser(username string) (User, error) {
++	return lookupUserFunc(func(u User) bool {
++		return u.Name == username
++	})
++}
++
++// LookupUid looks up a user by their user id in /etc/passwd. If the user cannot
++// be found (or there is no /etc/passwd file on the filesystem), then LookupId
++// returns an error.
++func LookupUid(uid int) (User, error) {
++	return lookupUserFunc(func(u User) bool {
++		return u.Uid == uid
++	})
++}
++
++func lookupUserFunc(filter func(u User) bool) (User, error) {
++	passwd, err := GetPasswd()
++	if err != nil {
++		return User{}, err
++	}
++	defer passwd.Close()
++
++	users, err := ParsePasswdFilter(passwd, filter)
++	if err != nil {
++		return User{}, err
++	}
++
++	if len(users) == 0 {
++		return User{}, ErrNoPasswdEntries
++	}
++
++	return users[0], nil
++}
++
++// LookupGroup looks up a group by its name in /etc/group. If the group cannot
++// be found (or there is no /etc/group file on the filesystem), then LookupGroup
++// returns an error.
++func LookupGroup(groupname string) (Group, error) {
++	return lookupGroupFunc(func(g Group) bool {
++		return g.Name == groupname
++	})
++}
++
++// LookupGid looks up a group by its group id in /etc/group. If the group cannot
++// be found (or there is no /etc/group file on the filesystem), then LookupGid
++// returns an error.
++func LookupGid(gid int) (Group, error) {
++	return lookupGroupFunc(func(g Group) bool {
++		return g.Gid == gid
++	})
++}
++
++func lookupGroupFunc(filter func(g Group) bool) (Group, error) {
++	group, err := GetGroup()
++	if err != nil {
++		return Group{}, err
++	}
++	defer group.Close()
++
++	groups, err := ParseGroupFilter(group, filter)
++	if err != nil {
++		return Group{}, err
++	}
++
++	if len(groups) == 0 {
++		return Group{}, ErrNoGroupEntries
++	}
++
++	return groups[0], nil
++}
++
++func GetPasswdPath() (string, error) {
++	return unixPasswdPath, nil
++}
++
++func GetPasswd() (io.ReadCloser, error) {
++	return os.Open(unixPasswdPath)
++}
++
++func GetGroupPath() (string, error) {
++	return unixGroupPath, nil
++}
++
++func GetGroup() (io.ReadCloser, error) {
++	return os.Open(unixGroupPath)
++}
++
++// CurrentUser looks up the current user by their user id in /etc/passwd.
++func CurrentUser() (User, error) {
++	return LookupUid(unix.Getuid())
++}
++
++// CurrentGroup looks up the current user's group by their primary group id.
++func CurrentGroup() (Group, error) {
++	return LookupGid(unix.Getgid())
++}
++
++func currentUserSubIDs(fileName string) ([]SubID, error) {
++	u, err := CurrentUser()
++	if err != nil {
++		return nil, err
++	}
++	filter := func(entry SubID) bool {
++		return entry.Name == u.Name || entry.Name == strconv.Itoa(u.Uid)
++	}
++	return ParseSubIDFileFilter(fileName, filter)
++}
++
++func CurrentUserSubUIDs() ([]SubID, error) {
++	return currentUserSubIDs("/etc/subuid")
++}
++
++func CurrentUserSubGIDs() ([]SubID, error) {
++	return currentUserSubIDs("/etc/subgid")
++}
++
++func CurrentProcessUIDMap() ([]IDMap, error) {
++	return ParseIDMapFile("/proc/self/uid_map")
++}
++
++func CurrentProcessGIDMap() ([]IDMap, error) {
++	return ParseIDMapFile("/proc/self/gid_map")
++}
+diff --git a/vendor/github.com/moby/term/term_aix.go b/vendor/github.com/moby/term/term_aix.go
+new file mode 100644
+--- /dev/null
++++ b/vendor/github.com/moby/term/term_aix.go
+@@ -0,0 +1,102 @@
++//go:build aix
++
++package term
++
++import (
++	"errors"
++	"io"
++	"os"
++
++	"golang.org/x/sys/unix"
++)
++
++// ErrInvalidState is returned if the state of the terminal is invalid.
++//
++// Deprecated: ErrInvalidState is no longer used.
++var ErrInvalidState = errors.New("Invalid terminal state")
++
++// terminalState holds the platform-specific state / console mode for the terminal.
++type terminalState struct {
++	termios unix.Termios
++}
++
++func stdStreams() (stdIn io.ReadCloser, stdOut, stdErr io.Writer) {
++	return os.Stdin, os.Stdout, os.Stderr
++}
++
++func getFdInfo(in interface{}) (uintptr, bool) {
++	var inFd uintptr
++	var isTerminalIn bool
++	if file, ok := in.(*os.File); ok {
++		inFd = file.Fd()
++		isTerminalIn = isTerminal(inFd)
++	}
++	return inFd, isTerminalIn
++}
++
++func getWinsize(fd uintptr) (*Winsize, error) {
++	uws, err := unix.IoctlGetWinsize(int(fd), unix.TIOCGWINSZ)
++	ws := &Winsize{Height: uws.Row, Width: uws.Col, x: uws.Xpixel, y: uws.Ypixel}
++	return ws, err
++}
++
++func setWinsize(fd uintptr, ws *Winsize) error {
++	// On AIX, IoctlSetWinsize takes req as int (ioctl_signed.go).
++	// TIOCSWINSZ = 0xffffffff80087467 overflows a compile-time int constant,
++	// so we store it in a variable first; the run-time conversion from uint64
++	// to int is well-defined on the 64-bit ppc64 ABI (signed wrap).
++	tiocswinsz := uint64(unix.TIOCSWINSZ)
++	return unix.IoctlSetWinsize(int(fd), int(tiocswinsz), &unix.Winsize{
++		Row:    ws.Height,
++		Col:    ws.Width,
++		Xpixel: ws.x,
++		Ypixel: ws.y,
++	})
++}
++
++func isTerminal(fd uintptr) bool {
++	_, err := tcget(fd)
++	return err == nil
++}
++
++func restoreTerminal(fd uintptr, state *State) error {
++	if state == nil {
++		return errors.New("invalid terminal state")
++	}
++	return tcset(fd, &state.termios)
++}
++
++func saveState(fd uintptr) (*State, error) {
++	termios, err := tcget(fd)
++	if err != nil {
++		return nil, err
++	}
++	return &State{termios: *termios}, nil
++}
++
++func disableEcho(fd uintptr, state *State) error {
++	newState := state.termios
++	newState.Lflag &^= unix.ECHO
++
++	return tcset(fd, &newState)
++}
++
++func setRawTerminal(fd uintptr) (*State, error) {
++	return makeRaw(fd)
++}
++
++func setRawTerminalOutput(uintptr) (*State, error) {
++	return nil, nil
++}
++
++func tcget(fd uintptr) (*unix.Termios, error) {
++	p, err := unix.IoctlGetTermios(int(fd), getTermios)
++	if err != nil {
++		return nil, err
++	}
++	return p, nil
++}
++
++func tcset(fd uintptr, p *unix.Termios) error {
++	return unix.IoctlSetTermios(int(fd), setTermios, p)
++}
+diff --git a/vendor/github.com/moby/term/term_unix.go b/vendor/github.com/moby/term/term_unix.go
+--- a/vendor/github.com/moby/term/term_unix.go
++++ b/vendor/github.com/moby/term/term_unix.go
+@@ -1,5 +1,5 @@
+-//go:build !windows
+-// +build !windows
++//go:build !windows && !aix
++// +build !windows,!aix
+ 
+ package term
+ 
+diff --git a/vendor/github.com/owenrumney/squealer/internal/pkg/scan/signals_unix.go b/vendor/github.com/owenrumney/squealer/internal/pkg/scan/signals_unix.go
+--- a/vendor/github.com/owenrumney/squealer/internal/pkg/scan/signals_unix.go
++++ b/vendor/github.com/owenrumney/squealer/internal/pkg/scan/signals_unix.go
+@@ -1,5 +1,5 @@
+-//go:build linux || bsd || darwin || freebsd || openbsd
+-// +build linux bsd darwin freebsd openbsd
++//go:build linux || bsd || darwin || freebsd || openbsd || aix
++// +build linux bsd darwin freebsd openbsd aix
+ 
+ package scan
+ 
+diff --git a/vendor/go.etcd.io/bbolt/internal/common/bucket.go b/vendor/go.etcd.io/bbolt/internal/common/bucket.go
+--- a/vendor/go.etcd.io/bbolt/internal/common/bucket.go
++++ b/vendor/go.etcd.io/bbolt/internal/common/bucket.go
+@@ -18,31 +18,31 @@ type InBucket struct {
+ 
+ func NewInBucket(root Pgid, seq uint64) InBucket {
+ 	return InBucket{
+-		root:     root,
+-		sequence: seq,
++		root:     disk64(root),
++		sequence: disk64(seq),
+ 	}
+ }
+ 
+ func (b *InBucket) RootPage() Pgid {
+-	return b.root
++	return disk64(b.root)
+ }
+ 
+ func (b *InBucket) SetRootPage(id Pgid) {
+-	b.root = id
++	b.root = disk64(id)
+ }
+ 
+ // InSequence returns the sequence. The reason why not naming it `Sequence`
+ // is to avoid duplicated name as `(*Bucket) Sequence()`
+ func (b *InBucket) InSequence() uint64 {
+-	return b.sequence
++	return disk64(b.sequence)
+ }
+ 
+ func (b *InBucket) SetInSequence(v uint64) {
+-	b.sequence = v
++	b.sequence = disk64(v)
+ }
+ 
+ func (b *InBucket) IncSequence() {
+-	b.sequence++
++	b.SetInSequence(b.InSequence() + 1)
+ }
+ 
+ func (b *InBucket) InlinePage(v []byte) *Page {
+@@ -50,5 +50,5 @@ func (b *InBucket) InlinePage(v []byte) *Page {
+ }
+ 
+ func (b *InBucket) String() string {
+-	return fmt.Sprintf("<pgid=%d,seq=%d>", b.root, b.sequence)
++	return fmt.Sprintf("<pgid=%d,seq=%d>", disk64(b.root), disk64(b.sequence))
+ }
+diff --git a/vendor/go.etcd.io/bbolt/internal/common/endian.go b/vendor/go.etcd.io/bbolt/internal/common/endian.go
+new file mode 100644
+--- /dev/null
++++ b/vendor/go.etcd.io/bbolt/internal/common/endian.go
+@@ -0,0 +1,37 @@
++package common
++
++import "math/bits"
++
++// Every multi-byte field of an on-disk structure is kept in disk byte order in
++// memory too, since the structures are mapped from the file. These convert a
++// value between host and disk order, in either direction.
++
++func disk16(v uint16) uint16 {
++	if swapBytes {
++		return bits.ReverseBytes16(v)
++	}
++	return v
++}
++
++func disk32(v uint32) uint32 {
++	if swapBytes {
++		return bits.ReverseBytes32(v)
++	}
++	return v
++}
++
++func disk64[T ~uint64](v T) T {
++	if swapBytes {
++		return T(bits.ReverseBytes64(uint64(v)))
++	}
++	return v
++}
++
++// PgidsToDisk converts page ids in place from host to disk order.
++func PgidsToDisk(ids []Pgid) {
++	if swapBytes {
++		for i := range ids {
++			ids[i] = disk64(ids[i])
++		}
++	}
++}
+diff --git a/vendor/go.etcd.io/bbolt/internal/common/endian_native.go b/vendor/go.etcd.io/bbolt/internal/common/endian_native.go
+new file mode 100644
+--- /dev/null
++++ b/vendor/go.etcd.io/bbolt/internal/common/endian_native.go
+@@ -0,0 +1,5 @@
++//go:build !((aix || bbolt_little_endian) && (ppc || ppc64 || s390x || mips || mips64))
++
++package common
++
++const swapBytes = false
+diff --git a/vendor/go.etcd.io/bbolt/internal/common/endian_swap.go b/vendor/go.etcd.io/bbolt/internal/common/endian_swap.go
+new file mode 100644
+--- /dev/null
++++ b/vendor/go.etcd.io/bbolt/internal/common/endian_swap.go
+@@ -0,0 +1,9 @@
++//go:build (aix || bbolt_little_endian) && (ppc || ppc64 || s390x || mips || mips64)
++
++package common
++
++// swapBytes makes a big-endian host store the database in little-endian byte
++// order, so that it can use files written on the usual platforms. Upstream
++// uses the host's order, which makes files unportable; builds other than aix
++// keep doing so unless the bbolt_little_endian tag is given.
++const swapBytes = true
+diff --git a/vendor/go.etcd.io/bbolt/internal/common/meta.go b/vendor/go.etcd.io/bbolt/internal/common/meta.go
+--- a/vendor/go.etcd.io/bbolt/internal/common/meta.go
++++ b/vendor/go.etcd.io/bbolt/internal/common/meta.go
+@@ -23,11 +23,11 @@ type Meta struct {
+ 
+ // Validate checks the marker bytes and version of the meta page to ensure it matches this binary.
+ func (m *Meta) Validate() error {
+-	if m.magic != Magic {
++	if disk32(m.magic) != Magic {
+ 		return errors.ErrInvalid
+-	} else if m.version != Version {
++	} else if disk32(m.version) != Version {
+ 		return errors.ErrVersionMismatch
+-	} else if m.checksum != m.Sum64() {
++	} else if disk64(m.checksum) != m.Sum64() {
+ 		return errors.ErrChecksum
+ 	}
+ 	return nil
+@@ -40,19 +40,19 @@ func (m *Meta) Copy(dest *Meta) {
+ 
+ // Write writes the meta onto a page.
+ func (m *Meta) Write(p *Page) {
+-	if m.root.root >= m.pgid {
+-		panic(fmt.Sprintf("root bucket pgid (%d) above high water mark (%d)", m.root.root, m.pgid))
+-	} else if m.freelist >= m.pgid && m.freelist != PgidNoFreelist {
++	if m.root.RootPage() >= disk64(m.pgid) {
++		panic(fmt.Sprintf("root bucket pgid (%d) above high water mark (%d)", m.root.RootPage(), disk64(m.pgid)))
++	} else if disk64(m.freelist) >= disk64(m.pgid) && disk64(m.freelist) != PgidNoFreelist {
+ 		// TODO: reject pgidNoFreeList if !NoFreelistSync
+-		panic(fmt.Sprintf("freelist pgid (%d) above high water mark (%d)", m.freelist, m.pgid))
++		panic(fmt.Sprintf("freelist pgid (%d) above high water mark (%d)", disk64(m.freelist), disk64(m.pgid)))
+ 	}
+ 
+ 	// Page id is either going to be 0 or 1 which we can determine by the transaction ID.
+-	p.id = Pgid(m.txid % 2)
++	p.SetId(Pgid(m.Txid() % 2))
+ 	p.SetFlags(MetaPageFlag)
+ 
+ 	// Calculate the checksum.
+-	m.checksum = m.Sum64()
++	m.SetChecksum(m.Sum64())
+ 
+ 	m.Copy(p.Meta())
+ }
+@@ -65,35 +65,35 @@ func (m *Meta) Sum64() uint64 {
+ }
+ 
+ func (m *Meta) Magic() uint32 {
+-	return m.magic
++	return disk32(m.magic)
+ }
+ 
+ func (m *Meta) SetMagic(v uint32) {
+-	m.magic = v
++	m.magic = disk32(v)
+ }
+ 
+ func (m *Meta) Version() uint32 {
+-	return m.version
++	return disk32(m.version)
+ }
+ 
+ func (m *Meta) SetVersion(v uint32) {
+-	m.version = v
++	m.version = disk32(v)
+ }
+ 
+ func (m *Meta) PageSize() uint32 {
+-	return m.pageSize
++	return disk32(m.pageSize)
+ }
+ 
+ func (m *Meta) SetPageSize(v uint32) {
+-	m.pageSize = v
++	m.pageSize = disk32(v)
+ }
+ 
+ func (m *Meta) Flags() uint32 {
+-	return m.flags
++	return disk32(m.flags)
+ }
+ 
+ func (m *Meta) SetFlags(v uint32) {
+-	m.flags = v
++	m.flags = disk32(v)
+ }
+ 
+ func (m *Meta) SetRootBucket(b InBucket) {
+@@ -105,57 +105,57 @@ func (m *Meta) RootBucket() *InBucket {
+ }
+ 
+ func (m *Meta) Freelist() Pgid {
+-	return m.freelist
++	return disk64(m.freelist)
+ }
+ 
+ func (m *Meta) SetFreelist(v Pgid) {
+-	m.freelist = v
++	m.freelist = disk64(v)
+ }
+ 
+ func (m *Meta) IsFreelistPersisted() bool {
+-	return m.freelist != PgidNoFreelist
++	return disk64(m.freelist) != PgidNoFreelist
+ }
+ 
+ func (m *Meta) Pgid() Pgid {
+-	return m.pgid
++	return disk64(m.pgid)
+ }
+ 
+ func (m *Meta) SetPgid(id Pgid) {
+-	m.pgid = id
++	m.pgid = disk64(id)
+ }
+ 
+ func (m *Meta) Txid() Txid {
+-	return m.txid
++	return disk64(m.txid)
+ }
+ 
+ func (m *Meta) SetTxid(id Txid) {
+-	m.txid = id
++	m.txid = disk64(id)
+ }
+ 
+ func (m *Meta) IncTxid() {
+-	m.txid += 1
++	m.SetTxid(m.Txid() + 1)
+ }
+ 
+ func (m *Meta) DecTxid() {
+-	m.txid -= 1
++	m.SetTxid(m.Txid() - 1)
+ }
+ 
+ func (m *Meta) Checksum() uint64 {
+-	return m.checksum
++	return disk64(m.checksum)
+ }
+ 
+ func (m *Meta) SetChecksum(v uint64) {
+-	m.checksum = v
++	m.checksum = disk64(v)
+ }
+ 
+ func (m *Meta) Print(w io.Writer) {
+-	fmt.Fprintf(w, "Version:    %d\n", m.version)
+-	fmt.Fprintf(w, "Page Size:  %d bytes\n", m.pageSize)
+-	fmt.Fprintf(w, "Flags:      %08x\n", m.flags)
+-	fmt.Fprintf(w, "Root:       <pgid=%d>\n", m.root.root)
+-	fmt.Fprintf(w, "Freelist:   <pgid=%d>\n", m.freelist)
+-	fmt.Fprintf(w, "HWM:        <pgid=%d>\n", m.pgid)
+-	fmt.Fprintf(w, "Txn ID:     %d\n", m.txid)
+-	fmt.Fprintf(w, "Checksum:   %016x\n", m.checksum)
++	fmt.Fprintf(w, "Version:    %d\n", disk32(m.version))
++	fmt.Fprintf(w, "Page Size:  %d bytes\n", disk32(m.pageSize))
++	fmt.Fprintf(w, "Flags:      %08x\n", disk32(m.flags))
++	fmt.Fprintf(w, "Root:       <pgid=%d>\n", m.root.RootPage())
++	fmt.Fprintf(w, "Freelist:   <pgid=%d>\n", disk64(m.freelist))
++	fmt.Fprintf(w, "HWM:        <pgid=%d>\n", disk64(m.pgid))
++	fmt.Fprintf(w, "Txn ID:     %d\n", disk64(m.txid))
++	fmt.Fprintf(w, "Checksum:   %016x\n", disk64(m.checksum))
+ 	fmt.Fprintf(w, "\n")
+ }
+diff --git a/vendor/go.etcd.io/bbolt/internal/common/page.go b/vendor/go.etcd.io/bbolt/internal/common/page.go
+--- a/vendor/go.etcd.io/bbolt/internal/common/page.go
++++ b/vendor/go.etcd.io/bbolt/internal/common/page.go
+@@ -3,6 +3,7 @@ package common
+ import (
+ 	"fmt"
+ 	"os"
++	"slices"
+ 	"sort"
+ 	"unsafe"
+ )
+@@ -37,10 +38,10 @@ type Page struct {
+ 
+ func NewPage(id Pgid, flags, count uint16, overflow uint32) *Page {
+ 	return &Page{
+-		id:       id,
+-		flags:    flags,
+-		count:    count,
+-		overflow: overflow,
++		id:       disk64(id),
++		flags:    disk16(flags),
++		count:    disk16(count),
++		overflow: disk32(overflow),
+ 	}
+ }
+ 
+@@ -55,23 +56,23 @@ func (p *Page) Typ() string {
+ 	} else if p.IsFreelistPage() {
+ 		return "freelist"
+ 	}
+-	return fmt.Sprintf("unknown<%02x>", p.flags)
++	return fmt.Sprintf("unknown<%02x>", disk16(p.flags))
+ }
+ 
+ func (p *Page) IsBranchPage() bool {
+-	return p.flags == BranchPageFlag
++	return disk16(p.flags) == BranchPageFlag
+ }
+ 
+ func (p *Page) IsLeafPage() bool {
+-	return p.flags == LeafPageFlag
++	return disk16(p.flags) == LeafPageFlag
+ }
+ 
+ func (p *Page) IsMetaPage() bool {
+-	return p.flags == MetaPageFlag
++	return disk16(p.flags) == MetaPageFlag
+ }
+ 
+ func (p *Page) IsFreelistPage() bool {
+-	return p.flags == FreelistPageFlag
++	return disk16(p.flags) == FreelistPageFlag
+ }
+ 
+ // IsValidPage checks Page flags correctness, only a single proper flag can be used.
+@@ -88,12 +89,12 @@ func (p *Page) Meta() *Meta {
+ }
+ 
+ func (p *Page) FastCheck(id Pgid) {
+-	if p.id != id {
+-		panic(fmt.Sprintf("assertion failed: Page expected to be: %v, but self identifies as %v", id, p.id))
++	if disk64(p.id) != id {
++		panic(fmt.Sprintf("assertion failed: Page expected to be: %v, but self identifies as %v", id, disk64(p.id)))
+ 	}
+ 	// Only one flag of page-type can be set.
+ 	if !p.IsValidPage() {
+-		panic(fmt.Sprintf("assertion failed: page %v: has unexpected type/flags: %x", p.id, p.flags))
++		panic(fmt.Sprintf("assertion failed: page %v: has unexpected type/flags: %x", disk64(p.id), disk16(p.flags)))
+ 	}
+ }
+ 
+@@ -105,11 +106,11 @@ func (p *Page) LeafPageElement(index uint16) *leafPageElement {
+ 
+ // LeafPageElements retrieves a list of leaf nodes.
+ func (p *Page) LeafPageElements() []leafPageElement {
+-	if p.count == 0 {
++	if disk16(p.count) == 0 {
+ 		return nil
+ 	}
+ 	data := UnsafeAdd(unsafe.Pointer(p), unsafe.Sizeof(*p))
+-	elems := unsafe.Slice((*leafPageElement)(data), int(p.count))
++	elems := unsafe.Slice((*leafPageElement)(data), int(disk16(p.count)))
+ 	return elems
+ }
+ 
+@@ -121,25 +122,25 @@ func (p *Page) BranchPageElement(index uint16) *branchPageElement {
+ 
+ // BranchPageElements retrieves a list of branch nodes.
+ func (p *Page) BranchPageElements() []branchPageElement {
+-	if p.count == 0 {
++	if disk16(p.count) == 0 {
+ 		return nil
+ 	}
+ 	data := UnsafeAdd(unsafe.Pointer(p), unsafe.Sizeof(*p))
+-	elems := unsafe.Slice((*branchPageElement)(data), int(p.count))
++	elems := unsafe.Slice((*branchPageElement)(data), int(disk16(p.count)))
+ 	return elems
+ }
+ 
+ func (p *Page) FreelistPageCount() (int, int) {
+ 	if !p.IsFreelistPage() {
+-		panic(fmt.Sprintf("assertion failed: can't get freelist page count from a non-freelist page: %2x", p.flags))
++		panic(fmt.Sprintf("assertion failed: can't get freelist page count from a non-freelist page: %2x", disk16(p.flags)))
+ 	}
+ 
+ 	// If the page.count is at the max uint16 value (64k) then it's considered
+ 	// an overflow and the size of the freelist is stored as the first element.
+-	var idx, count = 0, int(p.count)
++	var idx, count = 0, int(disk16(p.count))
+ 	if count == 0xFFFF {
+ 		idx = 1
+-		c := *(*Pgid)(UnsafeAdd(unsafe.Pointer(p), unsafe.Sizeof(*p)))
++		c := disk64(*(*Pgid)(UnsafeAdd(unsafe.Pointer(p), unsafe.Sizeof(*p))))
+ 		count = int(c)
+ 		if count < 0 {
+ 			panic(fmt.Sprintf("leading element count %d overflows int", c))
+@@ -151,7 +152,7 @@ func (p *Page) FreelistPageCount() (int, int) {
+ 
+ func (p *Page) FreelistPageIds() []Pgid {
+ 	if !p.IsFreelistPage() {
+-		panic(fmt.Sprintf("assertion failed: can't get freelist page IDs from a non-freelist page: %2x", p.flags))
++		panic(fmt.Sprintf("assertion failed: can't get freelist page IDs from a non-freelist page: %2x", disk16(p.flags)))
+ 	}
+ 
+ 	idx, count := p.FreelistPageCount()
+@@ -162,6 +163,11 @@ func (p *Page) FreelistPageIds() []Pgid {
+ 
+ 	data := UnsafeIndex(unsafe.Pointer(p), unsafe.Sizeof(*p), pgidSize, idx)
+ 	ids := unsafe.Slice((*Pgid)(data), count)
++	if swapBytes {
++		// The page may be mapped read-only: convert a copy.
++		ids = slices.Clone(ids)
++		PgidsToDisk(ids)
++	}
+ 
+ 	return ids
+ }
+@@ -180,46 +186,46 @@ func (p *Page) PageElementSize() uintptr {
+ }
+ 
+ func (p *Page) Id() Pgid {
+-	return p.id
++	return disk64(p.id)
+ }
+ 
+ func (p *Page) SetId(target Pgid) {
+-	p.id = target
++	p.id = disk64(target)
+ }
+ 
+ func (p *Page) Flags() uint16 {
+-	return p.flags
++	return disk16(p.flags)
+ }
+ 
+ func (p *Page) SetFlags(v uint16) {
+-	p.flags = v
++	p.flags = disk16(v)
+ }
+ 
+ func (p *Page) Count() uint16 {
+-	return p.count
++	return disk16(p.count)
+ }
+ 
+ func (p *Page) SetCount(target uint16) {
+-	p.count = target
++	p.count = disk16(target)
+ }
+ 
+ func (p *Page) Overflow() uint32 {
+-	return p.overflow
++	return disk32(p.overflow)
+ }
+ 
+ func (p *Page) SetOverflow(target uint32) {
+-	p.overflow = target
++	p.overflow = disk32(target)
+ }
+ 
+ func (p *Page) String() string {
+-	return fmt.Sprintf("ID: %d, Type: %s, count: %d, overflow: %d", p.id, p.Typ(), p.count, p.overflow)
++	return fmt.Sprintf("ID: %d, Type: %s, count: %d, overflow: %d", disk64(p.id), p.Typ(), disk16(p.count), disk32(p.overflow))
+ }
+ 
+ type Pages []*Page
+ 
+ func (s Pages) Len() int           { return len(s) }
+ func (s Pages) Swap(i, j int)      { s[i], s[j] = s[j], s[i] }
+-func (s Pages) Less(i, j int) bool { return s[i].id < s[j].id }
++func (s Pages) Less(i, j int) bool { return s[i].Id() < s[j].Id() }
+ 
+ // branchPageElement represents a node on a branch page.
+ type branchPageElement struct {
+@@ -229,32 +235,32 @@ type branchPageElement struct {
+ }
+ 
+ func (n *branchPageElement) Pos() uint32 {
+-	return n.pos
++	return disk32(n.pos)
+ }
+ 
+ func (n *branchPageElement) SetPos(v uint32) {
+-	n.pos = v
++	n.pos = disk32(v)
+ }
+ 
+ func (n *branchPageElement) Ksize() uint32 {
+-	return n.ksize
++	return disk32(n.ksize)
+ }
+ 
+ func (n *branchPageElement) SetKsize(v uint32) {
+-	n.ksize = v
++	n.ksize = disk32(v)
+ }
+ 
+ func (n *branchPageElement) Pgid() Pgid {
+-	return n.pgid
++	return disk64(n.pgid)
+ }
+ 
+ func (n *branchPageElement) SetPgid(v Pgid) {
+-	n.pgid = v
++	n.pgid = disk64(v)
+ }
+ 
+ // Key returns a byte slice of the node key.
+ func (n *branchPageElement) Key() []byte {
+-	return UnsafeByteSlice(unsafe.Pointer(n), 0, int(n.pos), int(n.pos)+int(n.ksize))
++	return UnsafeByteSlice(unsafe.Pointer(n), 0, int(disk32(n.pos)), int(disk32(n.pos))+int(disk32(n.ksize)))
+ }
+ 
+ // leafPageElement represents a node on a leaf page.
+@@ -267,61 +273,61 @@ type leafPageElement struct {
+ 
+ func NewLeafPageElement(flags, pos, ksize, vsize uint32) *leafPageElement {
+ 	return &leafPageElement{
+-		flags: flags,
+-		pos:   pos,
+-		ksize: ksize,
+-		vsize: vsize,
++		flags: disk32(flags),
++		pos:   disk32(pos),
++		ksize: disk32(ksize),
++		vsize: disk32(vsize),
+ 	}
+ }
+ 
+ func (n *leafPageElement) Flags() uint32 {
+-	return n.flags
++	return disk32(n.flags)
+ }
+ 
+ func (n *leafPageElement) SetFlags(v uint32) {
+-	n.flags = v
++	n.flags = disk32(v)
+ }
+ 
+ func (n *leafPageElement) Pos() uint32 {
+-	return n.pos
++	return disk32(n.pos)
+ }
+ 
+ func (n *leafPageElement) SetPos(v uint32) {
+-	n.pos = v
++	n.pos = disk32(v)
+ }
+ 
+ func (n *leafPageElement) Ksize() uint32 {
+-	return n.ksize
++	return disk32(n.ksize)
+ }
+ 
+ func (n *leafPageElement) SetKsize(v uint32) {
+-	n.ksize = v
++	n.ksize = disk32(v)
+ }
+ 
+ func (n *leafPageElement) Vsize() uint32 {
+-	return n.vsize
++	return disk32(n.vsize)
+ }
+ 
+ func (n *leafPageElement) SetVsize(v uint32) {
+-	n.vsize = v
++	n.vsize = disk32(v)
+ }
+ 
+ // Key returns a byte slice of the node key.
+ func (n *leafPageElement) Key() []byte {
+-	i := int(n.pos)
+-	j := i + int(n.ksize)
++	i := int(disk32(n.pos))
++	j := i + int(disk32(n.ksize))
+ 	return UnsafeByteSlice(unsafe.Pointer(n), 0, i, j)
+ }
+ 
+ // Value returns a byte slice of the node value.
+ func (n *leafPageElement) Value() []byte {
+-	i := int(n.pos) + int(n.ksize)
+-	j := i + int(n.vsize)
++	i := int(disk32(n.pos)) + int(disk32(n.ksize))
++	j := i + int(disk32(n.vsize))
+ 	return UnsafeByteSlice(unsafe.Pointer(n), 0, i, j)
+ }
+ 
+ func (n *leafPageElement) IsBucketEntry() bool {
+-	return n.flags&uint32(BucketLeafFlag) != 0
++	return disk32(n.flags)&uint32(BucketLeafFlag) != 0
+ }
+ 
+ func (n *leafPageElement) Bucket() *InBucket {
+diff --git a/vendor/go.etcd.io/bbolt/internal/freelist/shared.go b/vendor/go.etcd.io/bbolt/internal/freelist/shared.go
+--- a/vendor/go.etcd.io/bbolt/internal/freelist/shared.go
++++ b/vendor/go.etcd.io/bbolt/internal/freelist/shared.go
+@@ -300,11 +300,13 @@ func (t *shared) Write(p *common.Page) {
+ 		data := common.UnsafeAdd(unsafe.Pointer(p), unsafe.Sizeof(*p))
+ 		ids := unsafe.Slice((*common.Pgid)(data), l)
+ 		t.Copyall(ids)
++		common.PgidsToDisk(ids)
+ 	} else {
+ 		p.SetCount(0xFFFF)
+ 		data := common.UnsafeAdd(unsafe.Pointer(p), unsafe.Sizeof(*p))
+ 		ids := unsafe.Slice((*common.Pgid)(data), l+1)
+ 		ids[0] = common.Pgid(l)
+ 		t.Copyall(ids[1:])
++		common.PgidsToDisk(ids)
+ 	}
+ }
