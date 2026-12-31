@@ -23,9 +23,9 @@ import (
 	"github.com/aquasecurity/trivy/pkg/fanal/image"
 	"github.com/aquasecurity/trivy/pkg/fanal/types"
 
+	_ "github.com/aquasecurity/trivy/internal/sqlite"
 	_ "github.com/aquasecurity/trivy/pkg/fanal/analyzer/all"
 	_ "github.com/aquasecurity/trivy/pkg/fanal/handler/all"
-	_ "github.com/aquasecurity/trivy/internal/sqlite"
 )
 
 var update = flag.Bool("update", false, "update golden files")
