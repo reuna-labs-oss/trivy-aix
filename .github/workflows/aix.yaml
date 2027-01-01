@@ -1,0 +1,35 @@
+name: AIX
+on:
+  pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'mkdocs.yml'
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  aix:
+    name: Cross-build and test the AIX port
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      # Fails if hack/aix/deps.patch no longer applies to the dependencies in go.mod.
+      - name: Build for AIX
+        run: hack/aix/build.sh trivy-aix
+
+      # The skipped test needs a file which "mage test:unit" downloads.
+      - name: Test the packages that the port changed
+        run: |
+          go test -skip Test_rpmArchiveAnalyzer_Analyze ./internal/sqlite/... ./pkg/detector/ospkg/... ./pkg/fanal/analyzer/os/... \
+            ./pkg/fanal/analyzer/pkg/... ./pkg/fanal/analyzer/language/java/jar/... \
+            ./pkg/purl/... ./pkg/report/table/... ./pkg/scan/...
