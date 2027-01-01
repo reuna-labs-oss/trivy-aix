@@ -31,6 +31,7 @@ const (
 // Operating systems
 const (
 	ActiveState        OSType = "activestate"
+	AIX                OSType = "aix"
 	Alma               OSType = "alma"
 	Alpine             OSType = "alpine"
 	Amazon             OSType = "amazon"

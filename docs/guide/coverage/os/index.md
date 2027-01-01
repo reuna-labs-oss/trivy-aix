@@ -19,10 +19,10 @@ Trivy supports operating systems for
 | [Red Hat Enterprise Linux](rhel.md)            | 10 (SBOM only)                      | dnf/yum/rpm      |
 | [CentOS](centos.md)[^1]                        | 6, 7, 8                             | dnf/yum/rpm      |
 | [AlmaLinux](alma.md)                           | 8, 9, 10                            | dnf/yum/rpm      |
-| [Rocky Linux](rocky.md)                        | 8, 9                                | dnf/yum/rpm      |
-| [Oracle Linux](oracle.md)                      | 5, 6, 7, 8                          | dnf/yum/rpm      |
+| [Rocky Linux](rocky.md)                        | 8, 9, 10                            | dnf/yum/rpm      |
+| [Oracle Linux](oracle.md)                      | 5, 6, 7, 8, 9, 10                   | dnf/yum/rpm      |
 | [Azure Linux (CBL-Mariner)](azure.md)          | 1.0, 2.0, 3.0                       | tdnf/dnf/yum/rpm |
-| [Amazon Linux](amazon.md)                      | 1, 2, 2023                          | dnf/yum/rpm      |
+| [Amazon Linux](amazon.md)                      | 1, 2, 2023, 2027                    | dnf/yum/rpm      |
 | [openSUSE Leap](suse.md)                       | 42, 15                              | zypper/rpm       |
 | [openSUSE Tumbleweed](suse.md)                 | (n/a)                               | zypper/rpm       |
 | [SUSE Linux Enterprise](suse.md)               | 11, 12, 15                          | zypper/rpm       |
@@ -33,6 +33,7 @@ Trivy supports operating systems for
 | [Debian GNU/Linux](debian.md)                  | 7, 8, 9, 10, 11, 12                 | apt/dpkg         |
 | [Ubuntu](ubuntu.md)                            | All versions supported by Canonical | apt/dpkg         |
 | [Bottlerocket](bottlerocket.md)                | 1.7.0 and upper                     | bottlerocket     |
+| [AIX](aix.md)                                  | 7.2 (SBOM only)                     | installp, rpm    |
 | [OSs with installed Conda](../others/conda.md) | -                                   | conda            |
 
 ## Supported container images

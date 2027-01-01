@@ -221,6 +221,10 @@ func cryptoPrimitive(primitive ftypes.CryptoPrimitive) cdx.CryptoPrimitive {
 		return cdx.CryptoPrimitiveSignature
 	case ftypes.CryptoPrimitivePKE:
 		return cdx.CryptoPrimitivePKE
+	case ftypes.CryptoPrimitiveKEM:
+		return cdx.CryptoPrimitiveKEM
+	case ftypes.CryptoPrimitiveKeyAgree:
+		return cdx.CryptoPrimitiveKeyAgree
 	}
 	return cdx.CryptoPrimitiveUnknown
 }
@@ -238,7 +242,7 @@ func (*Marshaler) evidence(occurrences []core.Occurrence) *cdx.Evidence {
 	found := xslices.Map(occurrences, func(occurrence core.Occurrence) cdx.EvidenceOccurrence {
 		o := cdx.EvidenceOccurrence{Location: occurrence.Location}
 		if occurrence.LayerDiffID != "" {
-			o.AdditionalContext = Namespace + core.PropertyLayerDiffID + "=" + occurrence.LayerDiffID
+			o.AdditionalContext = core.PropertyNamespace + core.PropertyLayerDiffID + "=" + occurrence.LayerDiffID
 		}
 		return o
 	})

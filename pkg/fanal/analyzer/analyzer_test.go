@@ -21,6 +21,7 @@ import (
 	"github.com/aquasecurity/trivy/pkg/mapfs"
 	xio "github.com/aquasecurity/trivy/pkg/x/io"
 
+	_ "github.com/aquasecurity/trivy/internal/sqlite"
 	_ "github.com/aquasecurity/trivy/pkg/fanal/analyzer/imgconf/apk"
 	_ "github.com/aquasecurity/trivy/pkg/fanal/analyzer/language/java/jar"
 	_ "github.com/aquasecurity/trivy/pkg/fanal/analyzer/language/python/poetry"
@@ -31,7 +32,6 @@ import (
 	_ "github.com/aquasecurity/trivy/pkg/fanal/analyzer/pkg/dpkg"
 	_ "github.com/aquasecurity/trivy/pkg/fanal/analyzer/repo/apk"
 	_ "github.com/aquasecurity/trivy/pkg/fanal/handler/all"
-	_ "github.com/aquasecurity/trivy/internal/sqlite"
 )
 
 func TestAnalysisResult_Merge(t *testing.T) {
@@ -776,15 +776,15 @@ func TestAnalyzerGroup_AnalyzerVersions(t *testing.T) {
 				Analyzers: map[string]int{
 					"alpine":       1,
 					"apk-repo":     1,
-					"apk":          4,
+					"apk":          5,
 					"bundler":      1,
 					"dpkg-license": 1,
 					"ubuntu":       1,
 					"ubuntu-esm":   1,
 				},
 				PostAnalyzers: map[string]int{
-					"dpkg":   7,
-					"jar":    2,
+					"dpkg":   8,
+					"jar":    3,
 					"poetry": 1,
 				},
 			},
@@ -802,7 +802,7 @@ func TestAnalyzerGroup_AnalyzerVersions(t *testing.T) {
 			},
 			want: analyzer.Versions{
 				Analyzers: map[string]int{
-					"apk":     4,
+					"apk":     5,
 					"bundler": 1,
 				},
 				PostAnalyzers: map[string]int{

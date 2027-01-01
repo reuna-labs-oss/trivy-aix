@@ -1,8 +1,10 @@
 package core
 
 import (
+	"cmp"
 	"slices"
 	"sort"
+	"strings"
 
 	"github.com/samber/lo"
 
@@ -47,6 +49,9 @@ const (
 	PropertyFilePath        = "FilePath"
 	PropertyLayerDigest     = "LayerDigest"
 	PropertyLayerDiffID     = "LayerDiffID"
+
+	// Repository the package was distributed from
+	PropertyRepositoryClass = "RepositoryClass"
 
 	// PropertySourcedDigest records a digest of the component together with the source it was
 	// acquired from, as "<source>:<algorithm>:<value>". Neither CycloneDX hashes nor SPDX
@@ -154,13 +159,16 @@ type Component struct {
 	// SPDX: package.licenseConcluded, package.licenseDeclared
 	Licenses []string
 
-	// PkgIdentifier has PURL and BOMRef for the component
+	// PkgIdentifier has PURL, BOMRef and SPDXID for the component
 	// PURL:
 	//   CycloneDX: component.purl
 	//   SPDX: package.externalRefs.referenceLocator
 	// BOMRef:
 	//   CycloneDX: component.bom-ref
 	//   SPDX: N/A
+	// SPDXID:
+	//   CycloneDX: N/A
+	//   SPDX: package.SPDXID (SPDX 2.3), package.spdxId (SPDX 3.0)
 	PkgIdentifier ftypes.PkgIdentifier
 
 	// Supplier is the name of the supplier of the component
@@ -271,6 +279,27 @@ type Property struct {
 	External bool
 }
 
+// PropertyNamespace is the prefix of the names of Trivy properties in SBOMs.
+const PropertyNamespace = "aquasecurity:trivy:"
+
+// FullName returns the name of the property in an SBOM.
+// An external property keeps its name, any other property gets its namespace, the Trivy one by default.
+func (p Property) FullName() string {
+	if p.External {
+		return p.Name
+	}
+	return cmp.Or(p.Namespace, PropertyNamespace) + p.Name
+}
+
+// ParseProperty returns the property with the name and the value from an SBOM.
+// A property with the Trivy namespace is a Trivy property, any other property is external.
+func ParseProperty(name, value string) Property {
+	if n, found := strings.CutPrefix(name, PropertyNamespace); found {
+		return Property{Name: n, Value: value}
+	}
+	return Property{Name: name, Value: value, External: true}
+}
+
 type Properties []Property
 
 func (p Properties) Len() int { return len(p) }
@@ -298,6 +327,7 @@ type Vulnerability struct {
 	PkgName          string
 	InstalledVersion string
 	FixedVersion     string
+	Status           dtypes.Status
 	PrimaryURL       string
 	DataSource       *dtypes.DataSource
 }
@@ -386,6 +416,12 @@ func (b *BOM) AddVulnerabilities(c *Component, vulns []Vulnerability) {
 
 func (b *BOM) AddExternalReferences(refs []ExternalReference) {
 	b.externalReferences = append(b.externalReferences, refs...)
+}
+
+// EnableBOMRef enables the generation of BOM-Refs for the components without them,
+// e.g. when a BOM decoded from SPDX is written to CycloneDX.
+func (b *BOM) EnableBOMRef() {
+	b.opts.GenerateBOMRef = true
 }
 
 func (b *BOM) Root() *Component {

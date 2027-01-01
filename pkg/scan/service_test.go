@@ -1,6 +1,8 @@
 package scan_test
 
 import (
+	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -461,6 +463,116 @@ func TestService_generateArtifactID(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			got := s.GenerateArtifactID(tt.artifactInfo)
 			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// backend returns what a server would.
+type backend struct {
+	resp tTypes.ScanResponse
+}
+
+func (b backend) Scan(context.Context, string, string, []string, tTypes.ScanOptions) (tTypes.ScanResponse, error) {
+	return b.resp, nil
+}
+
+type inspected struct {
+	artifact.Artifact
+	ref artifact.Reference
+}
+
+func (a inspected) Inspect(context.Context) (artifact.Reference, error) { return a.ref, nil }
+func (a inspected) Clean(artifact.Reference) error                      { return nil }
+
+func TestScanner_ScanArtifact_AIX(t *testing.T) {
+	aix := ftypes.OS{
+		Family: ftypes.AIX,
+		Name:   "7.2.4.1",
+	}
+	osResult := tTypes.Result{
+		Target:   "host (aix 7.2.4.1)",
+		Class:    tTypes.ClassOSPkg,
+		Type:     ftypes.AIX,
+		Packages: []ftypes.Package{{Name: "bos.rte"}},
+	}
+	langResult := tTypes.Result{
+		Target: "Java",
+		Class:  tTypes.ClassLangPkg,
+	}
+	vuln := tTypes.ScanOptions{
+		Scanners: tTypes.Scanners{tTypes.VulnerabilityScanner},
+		PkgTypes: []string{tTypes.PkgTypeOS, tTypes.PkgTypeLibrary},
+	}
+
+	tests := []struct {
+		name     string
+		ref      artifact.Reference
+		resp     tTypes.ScanResponse
+		options  tTypes.ScanOptions
+		want     []string // targets
+		unwarned bool
+	}{
+		{
+			name:    "packages",
+			resp:    tTypes.ScanResponse{OS: aix, Results: tTypes.Results{osResult, langResult}},
+			options: vuln,
+			want:    []string{"host (aix 7.2.4.1)", "Java"},
+		},
+		{
+			name:    "server that doesn't know AIX",
+			resp:    tTypes.ScanResponse{OS: aix, Results: tTypes.Results{langResult}},
+			options: vuln,
+			want:    []string{"host (aix 7.2.4.1)", "Java"},
+		},
+		{
+			name: "image without software database",
+			ref: artifact.Reference{
+				ImageMetadata: artifact.ImageMetadata{
+					ConfigFile: v1.ConfigFile{OS: "aix"},
+				},
+			},
+			options: vuln,
+			want:    []string{"host (aix)"},
+		},
+		{
+			name: "no scan for vulnerabilities",
+			resp: tTypes.ScanResponse{OS: aix, Results: tTypes.Results{osResult}},
+			options: tTypes.ScanOptions{
+				Scanners: tTypes.Scanners{tTypes.SBOMScanner},
+				PkgTypes: []string{tTypes.PkgTypeOS},
+			},
+			want:     []string{"host (aix 7.2.4.1)"},
+			unwarned: true,
+		},
+		{
+			name: "other OS",
+			resp: tTypes.ScanResponse{
+				OS:      ftypes.OS{Family: ftypes.Alpine, Name: "3.20"},
+				Results: tTypes.Results{langResult},
+			},
+			options:  vuln,
+			want:     []string{"Java"},
+			unwarned: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.ref.Name = "host"
+			tt.resp.Results = slices.Clone(tt.resp.Results)
+			got, err := scan.NewService(backend{tt.resp}, inspected{ref: tt.ref}).ScanArtifact(t.Context(), tt.options)
+			require.NoError(t, err)
+
+			var targets []string
+			for i, r := range got.Results {
+				targets = append(targets, r.Target)
+				if i == 0 && !tt.unwarned {
+					require.Len(t, r.Warnings, 1)
+					assert.Contains(t, r.Warnings[0], "NOT checked")
+				} else {
+					assert.Empty(t, r.Warnings)
+				}
+			}
+			assert.Equal(t, tt.want, targets)
 		})
 	}
 }

@@ -9,23 +9,32 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/mldsa"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/rsa"
 	stdx509 "crypto/x509"
 	"crypto/x509/pkix"
+	"encoding"
 	"encoding/asn1"
 	"encoding/pem"
+	"errors"
+	"io/fs"
 	"math/big"
 	"net"
 	"net/url"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/cloudflare/circl/kem/mlkem/mlkem1024"
+	"github.com/cloudflare/circl/kem/mlkem/mlkem512"
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/aquasecurity/trivy/internal/testutil"
 	"github.com/aquasecurity/trivy/pkg/crypto"
 	cryptox509 "github.com/aquasecurity/trivy/pkg/crypto/parser/x509"
 	ftypes "github.com/aquasecurity/trivy/pkg/fanal/types"
@@ -56,8 +65,8 @@ Vx7bhgEA
 -----END CERTIFICATE-----
 `
 
-// x448CertificatePEM is a certificate for an X448 key, signed with an Ed25519 key. Neither
-// crypto/x509 nor the catalog knows X448, and the certificate comes from OpenSSL:
+// x448CertificatePEM is a certificate for an X448 key, signed with an Ed25519 key. It comes
+// from OpenSSL because crypto/x509 does not support X448.
 //
 //	docker run --rm alpine:3.22 sh -c '
 //	  apk add -q openssl &&
@@ -135,6 +144,38 @@ d4uUkKGsPSFY3xVCR5JmqacVJM/EssNZucY3
 `
 )
 
+// trustedCertificatePEM is a self-signed Ed25519 certificate wrapped in OpenSSL's
+// TRUSTED CERTIFICATE format with trust, reject and alias settings:
+//
+//	openssl req -x509 -newkey ed25519 -nodes -keyout /dev/null -subj /CN=trusted -days 36500 |
+//	  openssl x509 -trustout -addtrust serverAuth -addtrust clientAuth \
+//	    -addreject emailProtection -setalias trusted-ca
+const trustedCertificatePEM = `-----BEGIN TRUSTED CERTIFICATE-----
+MIIBOjCB7aADAgECAhRogtRBjmJZRL9Flla7qQkxGRg4rDAFBgMrZXAwEjEQMA4G
+A1UEAwwHdHJ1c3RlZDAgFw0yNjEyMjAxMDUxMzNaGA8yMTI2MTEyNjEwNTEzM1ow
+EjEQMA4GA1UEAwwHdHJ1c3RlZDAqMAUGAytlcAMhAO8tX8tSAg27tKtg8xNnU1B1
+RvwSw3DQEDPXLTbDXkj1o1MwUTAdBgNVHQ4EFgQU9U4UqpafqVQ0nw/XIBfTeJ9P
+P6cwHwYDVR0jBBgwFoAU9U4UqpafqVQ0nw/XIBfTeJ9PP6cwDwYDVR0TAQH/BAUw
+AwEB/zAFBgMrZXADQQCEiJpoh92UtQ6it22WRZpTJQcLlA91FDpYSkgwfw+4HaVD
+6343wzrn2FK9CPYLxWM7EWa4lHjDKhYFCBOuahAAMC4wFAYIKwYBBQUHAwEGCCsG
+AQUFBwMCoAoGCCsGAQUFBwMEDAp0cnVzdGVkLWNh
+-----END TRUSTED CERTIFICATE-----
+`
+
+// p192Algorithm is the only asset described from P-192 material.
+var p192Algorithm = ftypes.CryptoAssetInfo{
+	Kind: ftypes.CryptoKindAlgorithm,
+	Identity: ftypes.CryptoIdentity{
+		Method:     ftypes.CryptoMethodOID,
+		Value:      "1.2.840.10045.2.1",
+		Parameters: "curve=P-192",
+	},
+	Name: "EC-P-192",
+	Algorithm: &ftypes.CryptoAlgorithm{
+		Primitive: ftypes.CryptoPrimitiveUnknown,
+	},
+}
+
 // rsaPrivateKeyDER encodes a structurally valid 2048-bit RSA key in PKCS#1 after applying
 // mutate to it. Its values are not consistent with each other.
 func rsaPrivateKeyDER(t *testing.T, mutate func(*cryptox509.PKCS1PrivateKey)) []byte {
@@ -193,6 +234,12 @@ func TestParse(t *testing.T) {
 		PrivateKey: invalidRSAKey,
 	})
 	require.NoError(t, err)
+	pssAlgorithm := pkix.AlgorithmIdentifier{Algorithm: cryptox509.OIDRSASSAPSS}
+	// crypto/x509 rejects a public exponent over 2^31-1 in an RSAPublicKey.
+	pssKeyWithLargeExponent := pkcs8PrivateKeyDER(t, pssAlgorithm, rsaPrivateKeyDER(t, func(k *cryptox509.PKCS1PrivateKey) {
+		k.E = 1 << 31
+	}))
+	pssKeyWithoutPKCS1 := pkcs8PrivateKeyDER(t, pssAlgorithm, fixtures.unsupportedDER)
 
 	pemCertificate := found{
 		kind:     ftypes.CryptoKindCertificate,
@@ -239,6 +286,47 @@ func TestParse(t *testing.T) {
 				pemCertificate,
 				certificateKey,
 			},
+		},
+		{
+			name:  "trusted certificate PEM",
+			input: []byte(trustedCertificatePEM),
+			want: []found{
+				pemCertificate,
+				certificateKey,
+			},
+		},
+		{
+			name: "trusted certificate PEM without trust settings",
+			input: pem.EncodeToMemory(&pem.Block{
+				Type:  "TRUSTED CERTIFICATE",
+				Bytes: fixtures.certificateDER,
+			}),
+			want: []found{
+				pemCertificate,
+				certificateKey,
+			},
+		},
+		{
+			name: "certificate PEM with trailing trust settings",
+			input: pem.EncodeToMemory(&pem.Block{
+				Type:  "CERTIFICATE",
+				Bytes: decodePEM(t, trustedCertificatePEM),
+			}),
+		},
+		{
+			name: "trusted certificate PEM with trailing non-standard aux data",
+			input: pem.EncodeToMemory(&pem.Block{
+				Type:  "TRUSTED CERTIFICATE",
+				Bytes: append(bytes.Clone(fixtures.certificateDER), 0x30, 0x03, 0x0c, 0x01, 0xff),
+			}),
+			want: []found{
+				pemCertificate,
+				certificateKey,
+			},
+		},
+		{
+			name:  "malformed trusted certificate PEM",
+			input: pem.EncodeToMemory(&pem.Block{Type: "TRUSTED CERTIFICATE", Bytes: []byte{0x30, 0x80}}),
 		},
 		{
 			name:  "certificate DER",
@@ -431,6 +519,14 @@ func TestParse(t *testing.T) {
 			},
 		},
 		{
+			name:  "certificate bundle with a malformed RSA-PSS key",
+			input: bytes.Join([][]byte{fixtures.certificatePEM, certificatePEM(fixtures.malformedPSSCertificate)}, nil),
+			want: []found{
+				pemCertificate,
+				certificateKey,
+			},
+		},
+		{
 			name:  "X25519 certificate PEM",
 			input: certificatePEM(fixtures.x25519Certificate),
 			want: []found{
@@ -530,6 +626,14 @@ func TestParse(t *testing.T) {
 			want:  []found{pemPKCS8PrivateKey},
 		},
 		{
+			name:  "RSA-PSS key with a large public exponent PKCS8 PEM",
+			input: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pssKeyWithLargeExponent}),
+		},
+		{
+			name:  "RSA-PSS key without PKCS1 PKCS8 PEM",
+			input: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pssKeyWithoutPKCS1}),
+		},
+		{
 			name:  "RSA key without CRT values PKCS1 PEM",
 			input: pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: rsaKeyWithoutCRT}),
 			want:  []found{pemPKCS1PrivateKey},
@@ -554,8 +658,20 @@ func TestParse(t *testing.T) {
 			input: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: fixtures.csrDER}),
 		},
 		{
-			name:  "unsupported PKCS8 key under PRIVATE KEY",
+			name:  "X25519 PKCS8 private PEM",
 			input: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: fixtures.x25519PKCS8DER}),
+			want:  []found{pemPKCS8PrivateKey},
+		},
+		{
+			name:  "ML-KEM PKCS8 DER",
+			input: readKeyFixture(t, "openssl-ml-kem-768.txtar").mlSeedAndExpanded,
+			want: []found{{
+				kind:     ftypes.CryptoKindKey,
+				keyType:  ftypes.CryptoKeyTypePrivate,
+				method:   ftypes.CryptoMethodSPKISHA256,
+				format:   ftypes.CryptoKeyFormatPKCS8,
+				encoding: ftypes.CryptoEncodingDER,
+			}},
 		},
 		{
 			name:  "X25519 PKIX public PEM",
@@ -701,18 +817,6 @@ func TestParseAssets(t *testing.T) {
 			Primitive: ftypes.CryptoPrimitiveUnknown,
 		},
 	}
-	p192Algorithm := ftypes.CryptoAssetInfo{
-		Kind: ftypes.CryptoKindAlgorithm,
-		Identity: ftypes.CryptoIdentity{
-			Method:     ftypes.CryptoMethodOID,
-			Value:      "1.2.840.10045.2.1",
-			Parameters: "curve=P-192",
-		},
-		Name: "EC-P-192",
-		Algorithm: &ftypes.CryptoAlgorithm{
-			Primitive: ftypes.CryptoPrimitiveUnknown,
-		},
-	}
 	var p192Certificate struct {
 		TBSCertificate asn1.RawValue
 	}
@@ -815,6 +919,20 @@ func TestParseAssets(t *testing.T) {
 		},
 	}
 
+	rsaPSSAlgorithm := ftypes.CryptoAssetInfo{
+		Kind: ftypes.CryptoKindAlgorithm,
+		Identity: ftypes.CryptoIdentity{
+			Method:     ftypes.CryptoMethodOID,
+			Value:      "1.2.840.113549.1.1.10",
+			Parameters: "key-size=2048",
+		},
+		Name: "RSA-PSS-2048",
+		Algorithm: &ftypes.CryptoAlgorithm{
+			Family:    "RSASSA-PSS",
+			Primitive: ftypes.CryptoPrimitiveSignature,
+		},
+	}
+
 	// crypto/x509 does not parse an Ed448 key, so the key is described from its encoded
 	// form, and its size comes from the OID.
 	ed448Algorithm := ftypes.CryptoAssetInfo{
@@ -849,16 +967,17 @@ func TestParseAssets(t *testing.T) {
 			Method: ftypes.CryptoMethodOID,
 			Value:  "1.3.101.111",
 		},
-		Name: "1.3.101.111",
+		Name: "x448",
 		Algorithm: &ftypes.CryptoAlgorithm{
-			Primitive: ftypes.CryptoPrimitiveUnknown,
+			Family:    "ECDH",
+			Primitive: ftypes.CryptoPrimitiveKeyAgree,
 		},
 	}
 	x448CertificateKey := ftypes.CryptoAssetInfo{
 		Kind:     ftypes.CryptoKindKey,
 		KeyType:  ftypes.CryptoKeyTypePublic,
 		Identity: ftypes.DigestIdentity(ftypes.CryptoMethodSPKISHA256, fixtures.x448Certificate.RawSubjectPublicKeyInfo),
-		Name:     "1.3.101.111 public key",
+		Name:     "x448 public key",
 		Key: &ftypes.CryptoKey{
 			Size: 448,
 		},
@@ -874,16 +993,17 @@ func TestParseAssets(t *testing.T) {
 			Method: ftypes.CryptoMethodOID,
 			Value:  "1.3.101.110",
 		},
-		Name: "1.3.101.110",
+		Name: "x25519",
 		Algorithm: &ftypes.CryptoAlgorithm{
-			Primitive: ftypes.CryptoPrimitiveUnknown,
+			Family:    "ECDH",
+			Primitive: ftypes.CryptoPrimitiveKeyAgree,
 		},
 	}
 	x25519CertificateKey := ftypes.CryptoAssetInfo{
 		Kind:     ftypes.CryptoKindKey,
 		KeyType:  ftypes.CryptoKeyTypePublic,
 		Identity: ftypes.DigestIdentity(ftypes.CryptoMethodSPKISHA256, fixtures.x25519Certificate.RawSubjectPublicKeyInfo),
-		Name:     "1.3.101.110 public key",
+		Name:     "x25519 public key",
 		Key: &ftypes.CryptoKey{
 			Size: 256,
 		},
@@ -893,12 +1013,13 @@ func TestParseAssets(t *testing.T) {
 		}},
 	}
 
-	// at states where a description was found.
-	at := func(info ftypes.CryptoAssetInfo) ftypes.CryptoAsset {
-		return ftypes.CryptoAsset{
-			CryptoAssetInfo: info,
-			FilePath:        parsedFilePath,
-		}
+	slhdsaKeys := readKeyFixture(t, "openssl-slh-dsa-sha2-128s.txtar")
+	mlkemKeys := readKeyFixture(t, "openssl-ml-kem-768.txtar")
+	mldsaKeys := readKeyFixture(t, "openssl-ml-dsa-44.txtar")
+	ed448Keys := readKeyFixture(t, "openssl-ed448.txtar")
+	x448Keys := readKeyFixture(t, "openssl-x448.txtar")
+	privateKeyPEM := func(der []byte) []byte {
+		return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
 	}
 
 	tests := []struct {
@@ -1190,6 +1311,14 @@ func TestParseAssets(t *testing.T) {
 			want:  []ftypes.CryptoAsset{at(p192Algorithm)},
 		},
 		{
+			name: "P-192 trusted certificate PEM",
+			input: pem.EncodeToMemory(&pem.Block{
+				Type:  "TRUSTED CERTIFICATE",
+				Bytes: append(decodePEM(t, p192CertificatePEM), 0x30, 0x00),
+			}),
+			want: []ftypes.CryptoAsset{at(p192Algorithm)},
+		},
+		{
 			name:  "P-192 certificate DER",
 			input: decodePEM(t, p192CertificatePEM),
 			want:  []ftypes.CryptoAsset{at(p192Algorithm)},
@@ -1326,6 +1455,58 @@ func TestParseAssets(t *testing.T) {
 					Encoding:        ftypes.CryptoEncodingPEM,
 				},
 				at(ed448Algorithm),
+			},
+		},
+		{
+			// crypto/x509 does not parse an RSA-PSS key, so its size comes from the modulus
+			// in the encoded form.
+			name:  "RSA-PSS public key",
+			input: pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: fixtures.pssPKIXDER}),
+			want: []ftypes.CryptoAsset{
+				{
+					CryptoAssetInfo: ftypes.CryptoAssetInfo{
+						Kind:     ftypes.CryptoKindKey,
+						KeyType:  ftypes.CryptoKeyTypePublic,
+						Identity: ftypes.DigestIdentity(ftypes.CryptoMethodSPKISHA256, fixtures.pssPKIXDER),
+						Name:     "RSA-PSS-2048 public key",
+						Key: &ftypes.CryptoKey{
+							Size: 2048,
+						},
+						Relationships: []ftypes.CryptoRelationship{{
+							Type:         ftypes.CryptoRelationshipUsedWith,
+							RelatedAsset: rsaPSSAlgorithm.Descriptor(),
+						}},
+					},
+					FilePath: parsedFilePath,
+					Format:   ftypes.CryptoKeyFormatPKIX,
+					Encoding: ftypes.CryptoEncodingPEM,
+				},
+				at(rsaPSSAlgorithm),
+			},
+		},
+		{
+			name:  "RSA-PSS private key",
+			input: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: fixtures.pssPKCS8DER}),
+			want: []ftypes.CryptoAsset{
+				{
+					CryptoAssetInfo: ftypes.CryptoAssetInfo{
+						Kind:     ftypes.CryptoKindKey,
+						KeyType:  ftypes.CryptoKeyTypePrivate,
+						Identity: ftypes.DigestIdentity(ftypes.CryptoMethodSPKISHA256, fixtures.pssPKIXDER),
+						Name:     "RSA-PSS-2048 private key",
+						Key: &ftypes.CryptoKey{
+							Size: 2048,
+						},
+						Relationships: []ftypes.CryptoRelationship{{
+							Type:         ftypes.CryptoRelationshipUsedWith,
+							RelatedAsset: rsaPSSAlgorithm.Descriptor(),
+						}},
+					},
+					FilePath: parsedFilePath,
+					Format:   ftypes.CryptoKeyFormatPKCS8,
+					Encoding: ftypes.CryptoEncodingPEM,
+				},
+				at(rsaPSSAlgorithm),
 			},
 		},
 		{
@@ -1469,6 +1650,51 @@ func TestParseAssets(t *testing.T) {
 				Encoding: ftypes.CryptoEncodingPEM,
 			}},
 		},
+		{
+			name:  "SLH-DSA private key",
+			input: privateKeyPEM(slhdsaKeys.privateKey),
+			want:  privateKeyAssets(t, slhdsaKeys.publicKey, "SLH-DSA-SHA2-128s private key"),
+		},
+		{
+			name:  "ML-KEM seed-only private key",
+			input: privateKeyPEM(mlkemKeys.mlSeedOnly),
+			want:  privateKeyAssets(t, mlkemKeys.publicKey, "ML-KEM-768 private key"),
+		},
+		{
+			name:  "ML-KEM expanded-only private key",
+			input: privateKeyPEM(mlkemKeys.mlExpandedOnly),
+			want:  privateKeyAssets(t, mlkemKeys.publicKey, "ML-KEM-768 private key"),
+		},
+		{
+			name:  "ML-KEM both private key",
+			input: privateKeyPEM(mlkemKeys.mlSeedAndExpanded),
+			want:  privateKeyAssets(t, mlkemKeys.publicKey, "ML-KEM-768 private key"),
+		},
+		{
+			name:  "ML-DSA seed-only private key",
+			input: privateKeyPEM(mldsaKeys.mlSeedOnly),
+			want:  privateKeyAssets(t, mldsaKeys.publicKey, "ML-DSA-44 private key"),
+		},
+		{
+			name:  "ML-DSA both private key",
+			input: privateKeyPEM(mldsaKeys.mlSeedAndExpanded),
+			want:  privateKeyAssets(t, mldsaKeys.publicKey, "ML-DSA-44 private key"),
+		},
+		{
+			name:  "ML-DSA expanded-only private key",
+			input: privateKeyPEM(mldsaKeys.mlExpandedOnly),
+			want:  privateKeyAssets(t, mldsaKeys.publicKey, "ML-DSA-44 private key"),
+		},
+		{
+			name:  "Ed448 private key",
+			input: privateKeyPEM(ed448Keys.privateKey),
+			want:  privateKeyAssets(t, ed448Keys.publicKey, "Ed448 private key"),
+		},
+		{
+			name:  "X448 private key",
+			input: privateKeyPEM(x448Keys.privateKey),
+			want:  privateKeyAssets(t, x448Keys.publicKey, "x448 private key"),
+		},
 	}
 
 	for _, tt := range tests {
@@ -1535,31 +1761,95 @@ func TestParseCertificatePathLength(t *testing.T) {
 	}
 }
 
-// TestParseUnknownSignatureAlgorithm covers RSASSA-PSS, which the catalog leaves out
-// because its variants share one OID. An algorithm outside the catalog is still described,
-// named by the OID the certificate carries.
-func TestParseUnknownSignatureAlgorithm(t *testing.T) {
+func TestParseRSAPSSSignature(t *testing.T) {
 	fixtures := newFixtures(t)
 
-	assets := parse(t, certificatePEM(fixtures.pssCertificate))
-	require.Len(t, assets, 4)
-
-	signature := ftypes.CryptoAssetInfo{
-		Kind: ftypes.CryptoKindAlgorithm,
-		Identity: ftypes.CryptoIdentity{
-			Method: ftypes.CryptoMethodOID,
-			Value:  "1.2.840.113549.1.1.10",
+	tests := []struct {
+		name           string
+		certificate    *stdx509.Certificate
+		wantName       string
+		wantParameters string
+	}{
+		{
+			name:           "SHA-256",
+			certificate:    fixtures.pssCertificate,
+			wantName:       "RSA-PSS-SHA-256-MGF1-SHA-256-32",
+			wantParameters: "hash=SHA-256,mgf1-hash=SHA-256,salt-length=32",
 		},
-		Name: "1.2.840.113549.1.1.10",
-		Algorithm: &ftypes.CryptoAlgorithm{
-			Primitive: ftypes.CryptoPrimitiveUnknown,
+		{
+			name: "empty parameters",
+			certificate: withSignatureAlgorithm(t, fixtures.pssCertificate, pkix.AlgorithmIdentifier{
+				Algorithm:  cryptox509.OIDRSASSAPSS,
+				Parameters: asn1.RawValue{FullBytes: []byte{0x30, 0x00}},
+			}),
+			wantName:       "RSA-PSS-SHA-1-MGF1-SHA-1-20",
+			wantParameters: "hash=SHA-1,mgf1-hash=SHA-1,salt-length=20",
+		},
+		{
+			// RFC 4055 requires the parameters of a signature, and the certificate is still
+			// reported without them.
+			name: "no parameters",
+			certificate: withSignatureAlgorithm(t, fixtures.pssCertificate, pkix.AlgorithmIdentifier{
+				Algorithm: cryptox509.OIDRSASSAPSS,
+			}),
+			wantName: "RSA-PSS",
 		},
 	}
-	assert.Equal(t, signature, assets[1].CryptoAssetInfo)
-	assert.Contains(t, assets[0].Relationships, ftypes.CryptoRelationship{
-		Type:         ftypes.CryptoRelationshipSignedWith,
-		RelatedAsset: signature.Descriptor(),
-	})
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assets := parse(t, certificatePEM(tt.certificate))
+			require.Len(t, assets, 4)
+
+			signature := ftypes.CryptoAssetInfo{
+				Kind: ftypes.CryptoKindAlgorithm,
+				Identity: ftypes.CryptoIdentity{
+					Method:     ftypes.CryptoMethodOID,
+					Value:      "1.2.840.113549.1.1.10",
+					Parameters: tt.wantParameters,
+				},
+				Name: tt.wantName,
+				Algorithm: &ftypes.CryptoAlgorithm{
+					Family:    "RSASSA-PSS",
+					Primitive: ftypes.CryptoPrimitiveSignature,
+				},
+			}
+			assert.Equal(t, signature, assets[1].CryptoAssetInfo)
+			assert.Contains(t, assets[0].Relationships, ftypes.CryptoRelationship{
+				Type:         ftypes.CryptoRelationshipSignedWith,
+				RelatedAsset: signature.Descriptor(),
+			})
+		})
+	}
+}
+
+func TestParseRSAPSSKeyParameters(t *testing.T) {
+	fixtures := newFixtures(t)
+
+	tests := []struct {
+		name  string
+		input []byte
+	}{
+		{
+			name:  "public key",
+			input: fixtures.pssRestrictedPKIXDER,
+		},
+		{
+			name:  "private key",
+			input: fixtures.pssRestrictedPKCS8DER,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assets := parse(t, tt.input)
+			require.Len(t, assets, 2)
+
+			// The key states only the hash, and MGF1 and the salt take their defaults.
+			assert.Equal(t, "RSA-PSS-SHA-256-MGF1-SHA-1-20-2048", assets[1].Name)
+			assert.Equal(t, "key-size=2048,hash=SHA-256,mgf1-hash=SHA-1,salt-length=20", assets[1].Identity.Parameters)
+		})
+	}
 }
 
 // TestParseIdentity states what identity has to hold across files.
@@ -1575,6 +1865,34 @@ func TestParseIdentity(t *testing.T) {
 	t.Run("a private key and its public counterpart are one key of two kinds", func(t *testing.T) {
 		assert.Equal(t, publicKey[0].Identity, privateKey[0].Identity)
 		assert.NotEqual(t, publicKey[0].KeyType, privateKey[0].KeyType)
+	})
+
+	t.Run("an RSA-PSS private key and its public counterpart are one key with the same parameters", func(t *testing.T) {
+		pssPublicKey := parse(t, fixtures.pssRestrictedPKIXDER)
+		pssPrivateKey := parse(t, fixtures.pssRestrictedPKCS8DER)
+		assert.Equal(t, pssPublicKey[0].Identity, pssPrivateKey[0].Identity)
+	})
+
+	t.Run("X25519 private and public keys share an identity", func(t *testing.T) {
+		privateKey := parse(t, fixtures.x25519PKCS8DER)
+		publicKey := parse(t, fixtures.x25519PKIXDER)
+		require.Len(t, privateKey, 2)
+		require.Len(t, publicKey, 2)
+		assert.Equal(t, ftypes.CryptoKeyTypePrivate, privateKey[0].KeyType)
+		assert.Equal(t, publicKey[0].Identity, privateKey[0].Identity)
+	})
+
+	t.Run("DSA private and public keys share an identity and algorithm", func(t *testing.T) {
+		dsaKeys := readKeyFixture(t, "openssl-dsa-2048.txtar")
+		privateKey := parse(t, dsaKeys.privateKey)
+		publicKey := parse(t, dsaKeys.publicKey)
+		require.Len(t, privateKey, 2)
+		require.Len(t, publicKey, 2)
+		assert.Equal(t, ftypes.CryptoKeyTypePrivate, privateKey[0].KeyType)
+		assert.Equal(t, ftypes.CryptoKeyFormatPKCS8, privateKey[0].Format)
+		assert.Equal(t, publicKey[0].Identity, privateKey[0].Identity)
+		assert.Equal(t, publicKey[1], privateKey[1])
+		assert.Equal(t, "key-size=2048,subgroup-size=224", privateKey[1].Identity.Parameters)
 	})
 
 	t.Run("an encrypted container is identified on its own", func(t *testing.T) {
@@ -1611,15 +1929,198 @@ func TestParseIdentity(t *testing.T) {
 	t.Run("a certificate and a key file agree on the key they share", func(t *testing.T) {
 		assert.Equal(t, publicKey[0].Identity, certificate[2].Identity)
 	})
+
+	t.Run("a trusted certificate and its plain certificate produce the same assets", func(t *testing.T) {
+		trustedDER := decodePEM(t, trustedCertificatePEM)
+		var leadingCert asn1.RawValue
+		rest, err := asn1.Unmarshal(trustedDER, &leadingCert)
+		require.NoError(t, err)
+		require.NotEmpty(t, rest)
+
+		plainPEM := pem.EncodeToMemory(&pem.Block{
+			Type:  "CERTIFICATE",
+			Bytes: leadingCert.FullBytes,
+		})
+		trusted := parse(t, []byte(trustedCertificatePEM))
+		plain := parse(t, plainPEM)
+		assert.Equal(t, plain, trusted)
+
+		// The same certificate in both blocks in one file is reported once.
+		combined := parse(t, bytes.Join([][]byte{[]byte(trustedCertificatePEM), plainPEM}, nil))
+		assert.Equal(t, plain, combined)
+	})
 }
 
-// parse describes a file and checks that every asset it reports is valid and relates only
-// to assets reported with it.
+func TestParsePostQuantumPrivateKeys(t *testing.T) {
+	var (
+		oidMLKEM512  = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 4, 1}
+		oidMLKEM1024 = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 4, 3}
+		oidMLDSA65   = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, 18}
+		oidMLDSA87   = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, 19}
+	)
+
+	// The standard library exports neither expanded keys nor ML-KEM-512, so these come from
+	// CIRCL. The public keys of the other parameter sets come from the standard library.
+	mlkem512Seed := randomBytes(t, 64)
+	mlkem512Public, mlkem512Private := mlkem512.Scheme().DeriveKeyPair(mlkem512Seed)
+	mlkem512Encapsulation := marshalBinary(t, mlkem512Public)
+	mlkem512Expanded := marshalBinary(t, mlkem512Private)
+	mlkem1024Key, err := mlkem.GenerateKey1024()
+	require.NoError(t, err)
+	_, mlkem1024Private := mlkem1024.Scheme().DeriveKeyPair(mlkem1024Key.Bytes())
+	mlkem1024Expanded := marshalBinary(t, mlkem1024Private)
+	mldsa65Key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	require.NoError(t, err)
+	_, mldsa65Private := mldsa65.Scheme().DeriveKey(mldsa65Key.Bytes())
+	mldsa87Key, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	require.NoError(t, err)
+
+	type testCase struct {
+		name       string
+		oid        asn1.ObjectIdentifier
+		privateKey []byte
+		publicKey  []byte
+		wantName   string
+	}
+	tests := []testCase{
+		{
+			name:       "ML-KEM-512 seed-only",
+			oid:        oidMLKEM512,
+			privateKey: seedOnlyKey(t, mlkem512Seed),
+			publicKey:  mlkem512Encapsulation,
+			wantName:   "ML-KEM-512 private key",
+		},
+		{
+			name:       "ML-KEM-512 expanded-only",
+			oid:        oidMLKEM512,
+			privateKey: expandedOnlyKey(t, mlkem512Expanded),
+			publicKey:  mlkem512Encapsulation,
+			wantName:   "ML-KEM-512 private key",
+		},
+		{
+			name:       "ML-KEM-512 both",
+			oid:        oidMLKEM512,
+			privateKey: bothKey(t, mlkem512Seed, mlkem512Expanded),
+			publicKey:  mlkem512Encapsulation,
+			wantName:   "ML-KEM-512 private key",
+		},
+		{
+			name:       "ML-KEM-1024 seed-only",
+			oid:        oidMLKEM1024,
+			privateKey: seedOnlyKey(t, mlkem1024Key.Bytes()),
+			publicKey:  mlkem1024Key.EncapsulationKey().Bytes(),
+			wantName:   "ML-KEM-1024 private key",
+		},
+		{
+			name:       "ML-KEM-1024 expanded-only",
+			oid:        oidMLKEM1024,
+			privateKey: expandedOnlyKey(t, mlkem1024Expanded),
+			publicKey:  mlkem1024Key.EncapsulationKey().Bytes(),
+			wantName:   "ML-KEM-1024 private key",
+		},
+		{
+			name:       "ML-KEM-1024 both",
+			oid:        oidMLKEM1024,
+			privateKey: bothKey(t, mlkem1024Key.Bytes(), mlkem1024Expanded),
+			publicKey:  mlkem1024Key.EncapsulationKey().Bytes(),
+			wantName:   "ML-KEM-1024 private key",
+		},
+		{
+			name:       "ML-DSA-65 expanded-only",
+			oid:        oidMLDSA65,
+			privateKey: expandedOnlyKey(t, marshalBinary(t, mldsa65Private)),
+			publicKey:  mldsa65Key.PublicKey().Bytes(),
+			wantName:   "ML-DSA-65 private key",
+		},
+		{
+			name:       "ML-DSA-65 both",
+			oid:        oidMLDSA65,
+			privateKey: bothKey(t, mldsa65Key.Bytes(), randomBytes(t, 4032)),
+			publicKey:  mldsa65Key.PublicKey().Bytes(),
+			wantName:   "ML-DSA-65 private key",
+		},
+		{
+			name:       "ML-DSA-87 both",
+			oid:        oidMLDSA87,
+			privateKey: bothKey(t, mldsa87Key.Bytes(), randomBytes(t, 4896)),
+			publicKey:  mldsa87Key.PublicKey().Bytes(),
+			wantName:   "ML-DSA-87 private key",
+		},
+	}
+
+	// An SLH-DSA private key of 4n bytes ends with its public key of 2n bytes.
+	slhdsaParameterSets := []struct {
+		name string
+		arc  int
+		n    int
+	}{
+		{name: "SLH-DSA-SHA2-128f", arc: 21, n: 16},
+		{name: "SLH-DSA-SHA2-192s", arc: 22, n: 24},
+		{name: "SLH-DSA-SHA2-192f", arc: 23, n: 24},
+		{name: "SLH-DSA-SHA2-256s", arc: 24, n: 32},
+		{name: "SLH-DSA-SHA2-256f", arc: 25, n: 32},
+		{name: "SLH-DSA-SHAKE-128s", arc: 26, n: 16},
+		{name: "SLH-DSA-SHAKE-128f", arc: 27, n: 16},
+		{name: "SLH-DSA-SHAKE-192s", arc: 28, n: 24},
+		{name: "SLH-DSA-SHAKE-192f", arc: 29, n: 24},
+		{name: "SLH-DSA-SHAKE-256s", arc: 30, n: 32},
+		{name: "SLH-DSA-SHAKE-256f", arc: 31, n: 32},
+		{name: "HashSLH-DSA-SHA2-128s-SHA-256", arc: 35, n: 16},
+		{name: "HashSLH-DSA-SHA2-128f-SHA-256", arc: 36, n: 16},
+		{name: "HashSLH-DSA-SHA2-192s-SHA-512", arc: 37, n: 24},
+		{name: "HashSLH-DSA-SHA2-192f-SHA-512", arc: 38, n: 24},
+		{name: "HashSLH-DSA-SHA2-256s-SHA-512", arc: 39, n: 32},
+		{name: "HashSLH-DSA-SHA2-256f-SHA-512", arc: 40, n: 32},
+		{name: "HashSLH-DSA-SHAKE-128s-SHAKE128", arc: 41, n: 16},
+		{name: "HashSLH-DSA-SHAKE-128f-SHAKE128", arc: 42, n: 16},
+		{name: "HashSLH-DSA-SHAKE-192s-SHAKE256", arc: 43, n: 24},
+		{name: "HashSLH-DSA-SHAKE-192f-SHAKE256", arc: 44, n: 24},
+		{name: "HashSLH-DSA-SHAKE-256s-SHAKE256", arc: 45, n: 32},
+		{name: "HashSLH-DSA-SHAKE-256f-SHAKE256", arc: 46, n: 32},
+	}
+	for _, p := range slhdsaParameterSets {
+		key := randomBytes(t, 4*p.n)
+		tests = append(tests, testCase{
+			name:       p.name,
+			oid:        asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, p.arc},
+			privateKey: key,
+			publicKey:  key[2*p.n:],
+			wantName:   p.name + " private key",
+		})
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := parse(t, pem.EncodeToMemory(&pem.Block{
+				Type:  "PRIVATE KEY",
+				Bytes: pkcs8Key(t, tt.oid, tt.privateKey),
+			}))
+			assert.Equal(t, privateKeyAssets(t, marshalSPKI(t, tt.oid, tt.publicKey), tt.wantName), got)
+		})
+	}
+}
+
+// parse describes a file and checks the assets it reports.
 func parse(t *testing.T, content []byte) []ftypes.CryptoAsset {
 	t.Helper()
 
 	assets, err := cryptox509.Parse(t.Context(), parsedFilePath, content)
 	require.NoError(t, err)
+	checkAssets(t, assets)
+	return assets
+}
+
+// at states where a description was found.
+func at(info ftypes.CryptoAssetInfo) ftypes.CryptoAsset {
+	return ftypes.CryptoAsset{
+		CryptoAssetInfo: info,
+		FilePath:        parsedFilePath,
+	}
+}
+
+// checkAssets checks that every asset is valid and relates only to assets reported with it.
+func checkAssets(t *testing.T, assets []ftypes.CryptoAsset) {
+	t.Helper()
 
 	reported := set.New[ftypes.CryptoDescriptor]()
 	for i, asset := range assets {
@@ -1631,7 +2132,6 @@ func parse(t *testing.T, content []byte) []ftypes.CryptoAsset {
 			require.Truef(t, reported.Contains(relationship.RelatedAsset), "asset %d", i)
 		}
 	}
-	return assets
 }
 
 // recognized reduces assets to what the input was recognized as. Algorithm assets are left
@@ -1665,6 +2165,9 @@ type testFixtures struct {
 	// malformedKeyCertificate carries an X448 key whose SubjectPublicKeyInfo has an extra
 	// element, which crypto/x509 accepts for a key it does not decode.
 	malformedKeyCertificate *stdx509.Certificate
+	// malformedPSSCertificate carries an RSASSA-PSS key whose public value is not an
+	// RSAPublicKey.
+	malformedPSSCertificate *stdx509.Certificate
 	pathLenZero             *stdx509.Certificate
 	noCommonName            *stdx509.Certificate
 	otherCertificate        *stdx509.Certificate
@@ -1688,6 +2191,12 @@ type testFixtures struct {
 	dsaDER                  []byte
 	x25519PKCS8DER          []byte
 	x25519PKIXDER           []byte
+	pssPKIXDER              []byte
+	pssPKCS8DER             []byte
+	// pssRestrictedPKCS8DER and pssRestrictedPKIXDER carry one RSASSA-PSS key whose
+	// parameters name SHA-256 as its hash.
+	pssRestrictedPKCS8DER []byte
+	pssRestrictedPKIXDER  []byte
 	// malformedEd25519PKIXDER is an Ed25519 key with a public value of the wrong length.
 	malformedEd25519PKIXDER []byte
 	// malformedX25519PKIXDER is an X25519 key with a public value of the wrong length.
@@ -1808,7 +2317,6 @@ func newFixtures(t *testing.T) testFixtures {
 		NotAfter:     time.Unix(2, 0),
 	}, mldsaKey)
 
-	// A certificate signed with RSASSA-PSS, whose OID the catalog leaves out.
 	pssCertificate := newCertificate(t, &stdx509.Certificate{
 		SerialNumber:       big.NewInt(5),
 		Subject:            pkix.Name{CommonName: "pss.example.test"},
@@ -1885,6 +2393,18 @@ func newFixtures(t *testing.T) testFixtures {
 	// The signature no longer matches, which crypto/x509 does not check when parsing.
 	malformedKeyCertificate := withSubjectPublicKeyInfo(t, x448Certificate, malformedSPKI)
 
+	oidRSASSAPSS := asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 10}
+	pssPKIXDER := marshalSPKI(t, oidRSASSAPSS, stdx509.MarshalPKCS1PublicKey(&rsaKey.PublicKey))
+	malformedPSSCertificate := withSubjectPublicKeyInfo(t, otherCertificate, marshalSPKI(t, oidRSASSAPSS, []byte{1}))
+	pssPKCS8DER, _ := pssKeyDER(t, rsaKey, asn1.RawValue{})
+	pssParameters, err := asn1.Marshal(struct {
+		Hash pkix.AlgorithmIdentifier `asn1:"explicit,tag:0"`
+	}{
+		Hash: pkix.AlgorithmIdentifier{Algorithm: asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 2, 1}}, // id-sha256
+	})
+	require.NoError(t, err)
+	pssRestrictedPKCS8DER, pssRestrictedPKIXDER := pssKeyDER(t, rsaKey, asn1.RawValue{FullBytes: pssParameters})
+
 	unsupportedDER, err := asn1.Marshal(struct {
 		Value string
 	}{Value: "unsupported"})
@@ -1899,6 +2419,7 @@ func newFixtures(t *testing.T) testFixtures {
 		x448Certificate:         x448Certificate,
 		x25519Certificate:       parseCertificatePEM(t, x25519CertificatePEM),
 		malformedKeyCertificate: malformedKeyCertificate,
+		malformedPSSCertificate: malformedPSSCertificate,
 		pathLenZero:             pathLenZero,
 		noCommonName:            noCommonName,
 		otherCertificate:        otherCertificate,
@@ -1922,6 +2443,10 @@ func newFixtures(t *testing.T) testFixtures {
 		dsaDER:                  dsaDER,
 		x25519PKCS8DER:          x25519PKCS8DER,
 		x25519PKIXDER:           x25519PKIXDER,
+		pssPKIXDER:              pssPKIXDER,
+		pssPKCS8DER:             pssPKCS8DER,
+		pssRestrictedPKCS8DER:   pssRestrictedPKCS8DER,
+		pssRestrictedPKIXDER:    pssRestrictedPKIXDER,
 		malformedEd25519PKIXDER: marshalSPKI(t, asn1.ObjectIdentifier{1, 3, 101, 112}, []byte{1}),
 		malformedX25519PKIXDER:  marshalSPKI(t, asn1.ObjectIdentifier{1, 3, 101, 110}, []byte{1}),
 		csrDER:                  csrDER,
@@ -1950,6 +2475,151 @@ func parseCertificatePEM(t *testing.T, content string) *stdx509.Certificate {
 	certificate, err := stdx509.ParseCertificate(decodePEM(t, content))
 	require.NoError(t, err)
 	return certificate
+}
+
+// keyFixture holds the keys of a testdata file in DER.
+type keyFixture struct {
+	privateKey        []byte
+	publicKey         []byte
+	mlSeedOnly        []byte
+	mlExpandedOnly    []byte
+	mlSeedAndExpanded []byte
+}
+
+// readKeyFixture reads a key fixture from testdata. The fixtures are generated from this
+// directory:
+//
+//	docker run --rm --entrypoint sh -v "$PWD/testdata:/out" -w /tmp alpine/openssl:3.5.4@sha256:42c7389ef077aed0eb4e96d0abbd094083d701bbaff1313073b061c0c9cd8278 -euc '
+//	openssl genpkey -algorithm SLH-DSA-SHA2-128s -out slh-dsa.pem
+//	{
+//	  echo "-- private.pem --"; cat slh-dsa.pem
+//	  echo "-- public.pem --"; openssl pkey -in slh-dsa.pem -pubout
+//	} > /out/openssl-slh-dsa-sha2-128s.txtar
+//	openssl genpkey -algorithm ML-KEM-768 -provparam ml-kem.output_formats=seed-priv -out ml-kem.pem
+//	{
+//	  echo "-- seed-only.pem --"; openssl pkey -in ml-kem.pem -provparam ml-kem.output_formats=seed-only
+//	  echo "-- expanded-only.pem --"; openssl pkey -in ml-kem.pem -provparam ml-kem.output_formats=priv-only
+//	  echo "-- seed-and-expanded.pem --"; openssl pkey -in ml-kem.pem -provparam ml-kem.output_formats=seed-priv
+//	  echo "-- public.pem --"; openssl pkey -in ml-kem.pem -pubout
+//	} > /out/openssl-ml-kem-768.txtar
+//	openssl genpkey -algorithm ML-DSA-44 -provparam ml-dsa.output_formats=seed-priv -out ml-dsa.pem
+//	{
+//	  echo "-- seed-only.pem --"; openssl pkey -in ml-dsa.pem -provparam ml-dsa.output_formats=seed-only
+//	  echo "-- expanded-only.pem --"; openssl pkey -in ml-dsa.pem -provparam ml-dsa.output_formats=priv-only
+//	  echo "-- seed-and-expanded.pem --"; openssl pkey -in ml-dsa.pem -provparam ml-dsa.output_formats=seed-priv
+//	  echo "-- public.pem --"; openssl pkey -in ml-dsa.pem -pubout
+//	} > /out/openssl-ml-dsa-44.txtar
+//	openssl genpkey -algorithm Ed448 -out ed448.pem
+//	{
+//	  echo "-- private.pem --"; cat ed448.pem
+//	  echo "-- public.pem --"; openssl pkey -in ed448.pem -pubout
+//	} > /out/openssl-ed448.txtar
+//	openssl genpkey -algorithm X448 -out x448.pem
+//	{
+//	  echo "-- private.pem --"; cat x448.pem
+//	  echo "-- public.pem --"; openssl pkey -in x448.pem -pubout
+//	} > /out/openssl-x448.txtar
+//	openssl genpkey -genparam -algorithm DSA -pkeyopt dsa_paramgen_bits:2048 -out dsa.param
+//	openssl genpkey -paramfile dsa.param -out dsa.pem
+//	{
+//	  echo "-- private.pem --"; cat dsa.pem
+//	  echo "-- public.pem --"; openssl pkey -in dsa.pem -pubout
+//	} > /out/openssl-dsa-2048.txtar
+//	'
+func readKeyFixture(t *testing.T, name string) keyFixture {
+	t.Helper()
+
+	fsys := testutil.TxtarToFS(t, filepath.Join("testdata", name))
+	fixture := keyFixture{
+		privateKey:        readKeyFile(t, fsys, "private.pem"),
+		publicKey:         readKeyFile(t, fsys, "public.pem"),
+		mlSeedOnly:        readKeyFile(t, fsys, "seed-only.pem"),
+		mlExpandedOnly:    readKeyFile(t, fsys, "expanded-only.pem"),
+		mlSeedAndExpanded: readKeyFile(t, fsys, "seed-and-expanded.pem"),
+	}
+	require.NotNil(t, fixture.publicKey)
+	return fixture
+}
+
+// readKeyFile returns the DER of a PEM file in fsys, or nil if the file does not exist.
+func readKeyFile(t *testing.T, fsys fs.FS, name string) []byte {
+	t.Helper()
+
+	data, err := fs.ReadFile(fsys, name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	require.NoError(t, err)
+	block, _ := pem.Decode(data)
+	require.NotNil(t, block, name)
+	return block.Bytes
+}
+
+func privateKeyAssets(t *testing.T, spki []byte, name string) []ftypes.CryptoAsset {
+	t.Helper()
+
+	assets := parse(t, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: spki}))
+	require.Len(t, assets, 2)
+	assets[0].KeyType = ftypes.CryptoKeyTypePrivate
+	assets[0].Name = name
+	assets[0].Format = ftypes.CryptoKeyFormatPKCS8
+	return assets
+}
+
+func pkcs8Key(t *testing.T, oid asn1.ObjectIdentifier, privateKey []byte) []byte {
+	t.Helper()
+
+	der, err := asn1.Marshal(struct {
+		Version    int
+		Algorithm  pkix.AlgorithmIdentifier
+		PrivateKey []byte
+	}{
+		Algorithm:  pkix.AlgorithmIdentifier{Algorithm: oid},
+		PrivateKey: privateKey,
+	})
+	require.NoError(t, err)
+	return der
+}
+
+func seedOnlyKey(t *testing.T, seed []byte) []byte {
+	t.Helper()
+
+	der, err := asn1.Marshal(asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, Bytes: seed})
+	require.NoError(t, err)
+	return der
+}
+
+func expandedOnlyKey(t *testing.T, expanded []byte) []byte {
+	t.Helper()
+
+	der, err := asn1.Marshal(expanded)
+	require.NoError(t, err)
+	return der
+}
+
+func bothKey(t *testing.T, seed, expanded []byte) []byte {
+	t.Helper()
+
+	der, err := asn1.Marshal(struct{ Seed, ExpandedKey []byte }{seed, expanded})
+	require.NoError(t, err)
+	return der
+}
+
+func randomBytes(t *testing.T, n int) []byte {
+	t.Helper()
+
+	b := make([]byte, n)
+	_, err := rand.Read(b)
+	require.NoError(t, err)
+	return b
+}
+
+func marshalBinary(t *testing.T, v encoding.BinaryMarshaler) []byte {
+	t.Helper()
+
+	b, err := v.MarshalBinary()
+	require.NoError(t, err)
+	return b
 }
 
 // decodePEM returns the DER of the first PEM block in content.
@@ -2029,6 +2699,37 @@ func marshalSPKI(t *testing.T, oid asn1.ObjectIdentifier, publicKey []byte) []by
 	return der
 }
 
+// pkcs8PrivateKeyDER encodes privateKey in PKCS#8 under the given algorithm.
+func pkcs8PrivateKeyDER(t *testing.T, algorithm pkix.AlgorithmIdentifier, privateKey []byte) []byte {
+	t.Helper()
+
+	der, err := asn1.Marshal(cryptox509.PKCS8PrivateKey{
+		Algo:       algorithm,
+		PrivateKey: privateKey,
+	})
+	require.NoError(t, err)
+	return der
+}
+
+// pssKeyDER encodes key as an RSASSA-PSS key with the given parameters, as a private key in
+// PKCS#8 and as a public key in SubjectPublicKeyInfo. crypto/x509 encodes neither.
+func pssKeyDER(t *testing.T, key *rsa.PrivateKey, parameters asn1.RawValue) (private, public []byte) {
+	t.Helper()
+
+	algorithm := pkix.AlgorithmIdentifier{Algorithm: cryptox509.OIDRSASSAPSS, Parameters: parameters}
+	private = pkcs8PrivateKeyDER(t, algorithm, stdx509.MarshalPKCS1PrivateKey(key))
+	publicKey := stdx509.MarshalPKCS1PublicKey(&key.PublicKey)
+	public, err := asn1.Marshal(struct {
+		Algorithm        pkix.AlgorithmIdentifier
+		SubjectPublicKey asn1.BitString
+	}{
+		Algorithm:        algorithm,
+		SubjectPublicKey: asn1.BitString{Bytes: publicKey, BitLength: len(publicKey) * 8},
+	})
+	require.NoError(t, err)
+	return private, public
+}
+
 // withSubjectPublicKeyInfo re-encodes a certificate with spki in place of its own and
 // parses it back.
 func withSubjectPublicKeyInfo(t *testing.T, certificate *stdx509.Certificate, spki []byte) *stdx509.Certificate {
@@ -2036,6 +2737,21 @@ func withSubjectPublicKeyInfo(t *testing.T, certificate *stdx509.Certificate, sp
 
 	tbs := replaceInSequence(t, certificate.RawTBSCertificate, certificate.RawSubjectPublicKeyInfo, spki)
 	parsed, err := stdx509.ParseCertificate(replaceInSequence(t, certificate.Raw, certificate.RawTBSCertificate, tbs))
+	require.NoError(t, err)
+	return parsed
+}
+
+// withSignatureAlgorithm re-encodes a certificate with algorithm in place of its signature
+// algorithm, both in the TBSCertificate and outside it, and parses it back.
+func withSignatureAlgorithm(t *testing.T, certificate *stdx509.Certificate, algorithm pkix.AlgorithmIdentifier) *stdx509.Certificate {
+	t.Helper()
+
+	der, err := asn1.Marshal(algorithm)
+	require.NoError(t, err)
+	tbs := replaceInSequence(t, certificate.RawTBSCertificate, certificate.RawSignatureAlgorithm, der)
+	raw := replaceInSequence(t, certificate.Raw, certificate.RawTBSCertificate, tbs)
+	raw = replaceInSequence(t, raw, certificate.RawSignatureAlgorithm, der)
+	parsed, err := stdx509.ParseCertificate(raw)
 	require.NoError(t, err)
 	return parsed
 }

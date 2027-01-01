@@ -45,6 +45,7 @@ const (
 	// Temporary type before being added in github.com/package-url/packageurl-go
 	// cf. https://github.com/package-url/purl-spec/issues/454
 	packageurlTypeBottlerocket = "bottlerocket"
+	packageurlTypeAIX          = "aix"
 )
 
 type PackageURL packageurl.PackageURL
@@ -68,6 +69,10 @@ func New(t ftypes.TargetType, metadata types.Metadata, pkg ftypes.Package) (*Pac
 	pkg.Epoch = 0 // we moved Epoch to qualifiers so we don't need it in version
 
 	ptype := purlType(t)
+	if ptype == packageurlTypeAIX && pkg.Arch != "" {
+		// AIX filesets have no architecture, RPM packages always do.
+		ptype = packageurl.TypeRPM
+	}
 	name := pkg.Name
 	ver := utils.FormatVersion(pkg)
 	namespace := ""
@@ -201,7 +206,7 @@ func (p *PackageURL) LangType() ftypes.LangType {
 
 func (p *PackageURL) Class() types.ResultClass {
 	switch p.Type {
-	case packageurl.TypeApk, packageurl.TypeDebian, packageurl.TypeRPM, packageurlTypeBottlerocket:
+	case packageurl.TypeApk, packageurl.TypeDebian, packageurl.TypeRPM, packageurlTypeBottlerocket, packageurlTypeAIX:
 		// OS packages
 		return types.ClassOSPkg
 	default:
@@ -490,6 +495,8 @@ func purlType(t ftypes.TargetType) string {
 		ftypes.OpenSUSELeap, ftypes.OpenSUSETumbleweed, ftypes.SLES, ftypes.SLEMicro, ftypes.Photon,
 		ftypes.Azure, ftypes.CBLMariner, ftypes.CoreOS:
 		return packageurl.TypeRPM
+	case ftypes.AIX:
+		return packageurlTypeAIX
 	case ftypes.Bottlerocket:
 		return packageurlTypeBottlerocket
 	case TypeOCI:

@@ -240,6 +240,33 @@ func Test_renderSummary(t *testing.T) {
 		want     string
 	}{
 		{
+			name:     "result with a warning",
+			scanners: []types.Scanner{types.VulnerabilityScanner},
+			report: types.Report{
+				Results: []types.Result{
+					{
+						Target:   "host (aix 7.2.4.1)",
+						Class:    types.ClassOSPkg,
+						Type:     ftypes.AIX,
+						Warnings: []string{"Not checked"},
+					},
+				},
+			},
+			want: `
+Report Summary
+
+┌────────────────────┬──────┬─────────────────┐
+│       Target       │ Type │ Vulnerabilities │
+├────────────────────┼──────┼─────────────────┤
+│ host (aix 7.2.4.1) │ aix  │        -        │
+└────────────────────┴──────┴─────────────────┘
+Legend:
+- '-': Not scanned
+- '0': Clean (no security findings detected)
+
+`,
+		},
+		{
 			name: "happy path all scanners",
 			scanners: []types.Scanner{
 				types.VulnerabilityScanner,

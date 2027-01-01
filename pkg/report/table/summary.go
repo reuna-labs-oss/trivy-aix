@@ -56,6 +56,9 @@ func (s VulnerabilityScanner) Header() string {
 }
 
 func (s VulnerabilityScanner) Count(result types.Result) int {
+	if len(result.Warnings) > 0 && len(result.Vulnerabilities) == 0 {
+		return -1 // Not checked is not the same as clean.
+	}
 	if result.Class == types.ClassOSPkg || result.Class == types.ClassLangPkg {
 		return len(result.Vulnerabilities)
 	}

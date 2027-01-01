@@ -31,6 +31,7 @@ const (
 	TypeCoreOS     Type = "coreos"
 
 	// OS Package
+	TypeAIXFileset            Type = "aix-fileset"
 	TypeApk                   Type = "apk"
 	TypeBottlerocketInventory Type = "bottlerocket-inventory"
 	TypeDpkg                  Type = "dpkg"
@@ -183,6 +184,7 @@ var (
 		TypeSUSE,
 		TypeUbuntu,
 		TypeUbuntuESM,
+		TypeAIXFileset,
 		TypeApk,
 		TypeBottlerocketInventory,
 		TypeDpkg,

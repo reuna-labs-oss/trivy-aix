@@ -25,7 +25,7 @@ func init() {
 	analyzer.RegisterAnalyzer(newRPMPkgAnalyzer())
 }
 
-const version = 4
+const version = 6
 
 var (
 	requiredFiles = []string{
@@ -43,6 +43,11 @@ var (
 
 		// CoreOS
 		"usr/share/rpm/rpmdb.sqlite",
+
+		// AIX Toolbox
+		"opt/freeware/packages/Packages",
+		"opt/freeware/packages/Packages.db",
+		"opt/freeware/packages/rpmdb.sqlite",
 	}
 
 	errUnexpectedNameFormat = xerrors.New("unexpected name format")
@@ -252,10 +257,15 @@ func splitFileName(filename string) (name, ver, rel string, err error) {
 }
 
 func packageProvidedByVendor(pkg *rpmdb.PackageInfo) bool {
-	if pkg.Vendor == "" {
-		// Official Amazon packages may not contain `Vendor` field:
-		// https://github.com/aquasecurity/trivy/issues/5887
-		return strings.Contains(pkg.Release, "amzn")
+	// Packages built for Amazon Linux carry "amzn" in their release, but the vendor of the official
+	// ones is not always one of osVendors. It can be missing
+	// (https://github.com/aquasecurity/trivy/issues/5887), or be "Amazon" (Amazon Corretto),
+	// "Amazon Web Services, Inc", "Amazon AWS" or "Koji"
+	// (https://github.com/aquasecurity/trivy/issues/11824). A third-party package built for
+	// Amazon Linux is then scanned as an official one, which is better than skipping official
+	// packages and hiding their vulnerabilities.
+	if strings.Contains(pkg.Release, "amzn") {
+		return true
 	}
 
 	for _, vendor := range osVendors {

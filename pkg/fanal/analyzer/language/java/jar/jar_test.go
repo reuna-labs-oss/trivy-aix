@@ -1,6 +1,8 @@
 package jar
 
 import (
+	"archive/zip"
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
@@ -186,6 +188,46 @@ func Test_javaLibraryAnalyzer_Analyze(t *testing.T) {
 
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func Test_javaLibraryAnalyzer_JavaDBError(t *testing.T) {
+	// The Java DB is there, but queries fail as it has no tables.
+	cacheDir := t.TempDir()
+	metadata, err := os.ReadFile("testdata/java-db/metadata.json")
+	require.NoError(t, err)
+	require.NoError(t, os.Mkdir(filepath.Join(cacheDir, "java-db"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(cacheDir, "java-db", "metadata.json"), metadata, 0o600))
+
+	repo, err := name.NewTag(javadb.DefaultGHCRRepository)
+	require.NoError(t, err)
+	javadb.Init(cacheDir, []name.Reference{repo}, true, false, types.RegistryOptions{})
+
+	// JAR files without pom.properties need the Java DB.
+	zipped := func(name string, content []byte) []byte {
+		var buf bytes.Buffer
+		w := zip.NewWriter(&buf)
+		f, err := w.Create(name)
+		require.NoError(t, err)
+		_, err = f.Write(content)
+		require.NoError(t, err)
+		require.NoError(t, w.Close())
+		return buf.Bytes()
+	}
+	jar := zipped("A.class", []byte("A"))
+
+	for fileName, content := range map[string][]byte{
+		"a-1.0.jar": jar,
+		"b.war":     zipped("WEB-INF/lib/a-1.0.jar", jar),
+	} {
+		t.Run(fileName, func(t *testing.T) {
+			mfs := mapfs.New()
+			require.NoError(t, mfs.WriteVirtualFile(fileName, content, 0o600))
+
+			a := javaLibraryAnalyzer{}
+			_, err := a.PostAnalyze(t.Context(), analyzer.PostAnalysisInput{FS: mfs})
+			require.ErrorContains(t, err, "Java DB error")
 		})
 	}
 }

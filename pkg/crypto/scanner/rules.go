@@ -22,8 +22,8 @@ var rules = []rule{
 		title:    "SHA-1 certificate signature",
 		severity: dbTypes.SeverityMedium,
 		kind:     ftypes.CryptoKindCertificate,
-		match:    matchSHA1Signature,
-		message:  sha1SignatureMessage,
+		match:    matchSignatureHash(hashesWithSHA1),
+		message:  signatureMessage,
 	},
 	{
 		id:       "CRYPTO-0002",
@@ -57,11 +57,21 @@ var rules = []rule{
 		match:    matchSmallECPrivateKey,
 		message:  smallECPrivateKeyMessage,
 	},
+	{
+		id:       "CRYPTO-0006",
+		title:    "MD2, MD4 or MD5 certificate signature",
+		severity: dbTypes.SeverityHigh,
+		kind:     ftypes.CryptoKindCertificate,
+		match:    matchSignatureHash(hashesWithBrokenHash),
+		message:  signatureMessage,
+	},
 }
 
 const (
 	// oidRSAEncryption identifies the RSA key algorithm, defined by RFC 8017 appendix A.1.
 	oidRSAEncryption = "1.2.840.113549.1.1.1"
+	// oidRSASSAPSS identifies an RSA key restricted to RSASSA-PSS, defined by RFC 4055 section 1.2.
+	oidRSASSAPSS = "1.2.840.113549.1.1.10"
 	// oidECPublicKey identifies the elliptic curve key algorithm, defined by RFC 5480 section 2.1.1.
 	oidECPublicKey = "1.2.840.10045.2.1"
 )
@@ -73,8 +83,7 @@ const (
 	minSecurityLevel = 112
 )
 
-// sha1SignatureOIDs are the signature algorithms that hash with SHA-1. RSASSA-PSS names its
-// hash in parameters that are not collected, so it is left out.
+// sha1SignatureOIDs are the signature algorithms whose OID fixes SHA-1 as the hash.
 var sha1SignatureOIDs = []string{
 	"1.2.840.113549.1.1.5", // sha1WithRSAEncryption, RFC 3279 section 2.2.1
 	"1.3.14.3.2.29",        // sha1WithRSAEncryption under the OIW arc
@@ -82,15 +91,44 @@ var sha1SignatureOIDs = []string{
 	"1.2.840.10045.4.1",    // ecdsa-with-SHA1, RFC 3279 section 2.2.3
 }
 
-func matchSHA1Signature(asset ftypes.CryptoAsset, _ time.Time) (types.CryptoEvidence, bool) {
-	signature, found := relatedAlgorithm(asset, ftypes.CryptoRelationshipSignedWith)
-	if !found || !slices.Contains(sha1SignatureOIDs, signature.Value) {
-		return types.CryptoEvidence{}, false
+// brokenSignatureHashOIDs are the signature algorithms that hash with MD2, MD4 or MD5.
+var brokenSignatureHashOIDs = []string{
+	"1.2.840.113549.1.1.2", // md2WithRSAEncryption, RFC 3279 section 2.2.1
+	"1.2.840.113549.1.1.3", // md4WithRSAEncryption, RFC 2313 section 11
+	"1.2.840.113549.1.1.4", // md5WithRSAEncryption, RFC 3279 section 2.2.1
+}
+
+// sha1HashName is the name of SHA-1 in the hash parameter of an RSASSA-PSS algorithm.
+const sha1HashName = "SHA-1"
+
+func matchSignatureHash(hashesWith func(ftypes.CryptoIdentity) bool) func(ftypes.CryptoAsset, time.Time) (types.CryptoEvidence, bool) {
+	return func(asset ftypes.CryptoAsset, _ time.Time) (types.CryptoEvidence, bool) {
+		signature, found := relatedAlgorithm(asset, ftypes.CryptoRelationshipSignedWith)
+		if !found || !hashesWith(signature) {
+			return types.CryptoEvidence{}, false
+		}
+		return types.CryptoEvidence{
+			SignatureAlgorithm:    crypto.AlgorithmName(signature),
+			SignatureAlgorithmOID: signature.Value,
+		}, true
 	}
-	return types.CryptoEvidence{
-		SignatureAlgorithm:    crypto.AlgorithmName(signature.Value),
-		SignatureAlgorithmOID: signature.Value,
-	}, true
+}
+
+// hashesWithBrokenHash reports whether a signature algorithm hashes with MD2, MD4 or MD5.
+// RSASSA-PSS allows none of them, so only the OID is checked.
+func hashesWithBrokenHash(signature ftypes.CryptoIdentity) bool {
+	return slices.Contains(brokenSignatureHashOIDs, signature.Value)
+}
+
+// hashesWithSHA1 reports whether a signature algorithm hashes the message with SHA-1. An
+// RSASSA-PSS signature names the hash in its parameters. The hash of MGF1 is not checked,
+// because a SHA-1 collision forges a signature only through the hash of the message.
+func hashesWithSHA1(signature ftypes.CryptoIdentity) bool {
+	if signature.Value == oidRSASSAPSS {
+		parameters, err := signature.AlgorithmParameters()
+		return err == nil && parameters.PSS != nil && parameters.PSS.Hash == sha1HashName
+	}
+	return slices.Contains(sha1SignatureOIDs, signature.Value)
 }
 
 func matchSmallRSAKey(asset ftypes.CryptoAsset, _ time.Time) (types.CryptoEvidence, bool) {
@@ -98,7 +136,7 @@ func matchSmallRSAKey(asset ftypes.CryptoAsset, _ time.Time) (types.CryptoEviden
 		return types.CryptoEvidence{}, false
 	}
 	algorithm, found := relatedAlgorithm(asset, ftypes.CryptoRelationshipUsedWith)
-	if !found || algorithm.Value != oidRSAEncryption {
+	if !found || (algorithm.Value != oidRSAEncryption && algorithm.Value != oidRSASSAPSS) {
 		return types.CryptoEvidence{}, false
 	}
 	return types.CryptoEvidence{
@@ -182,7 +220,7 @@ func matchExpiredCertificate(asset ftypes.CryptoAsset, now time.Time) (types.Cry
 	}, true
 }
 
-func sha1SignatureMessage(e types.CryptoEvidence) string {
+func signatureMessage(e types.CryptoEvidence) string {
 	return fmt.Sprintf("Certificate is signed with %s", e.SignatureAlgorithm)
 }
 

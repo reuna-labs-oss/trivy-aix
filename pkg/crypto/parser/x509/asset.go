@@ -77,9 +77,7 @@ func describeCertificate(
 		},
 	}
 
-	// A signature algorithm gets no key parameters, because the key that produced the
-	// signature belongs to the issuer, and this certificate stores the key of its subject.
-	signature := crypto.DescribeAlgorithm(cert.signatureOID, 0, 0, "")
+	signature := crypto.DescribeSignatureAlgorithm(cert.signatureAlgorithm)
 	info.Relationships = append(info.Relationships, ftypes.CryptoRelationship{
 		Type:         ftypes.CryptoRelationshipSignedWith,
 		RelatedAsset: signature.Descriptor(),
@@ -129,6 +127,7 @@ func describeStandaloneKey(obj object, keyType ftypes.CryptoKeyType) ([]ftypes.C
 			CryptoAssetInfo: key,
 			Format:          obj.keyFormat,
 			Encoding:        obj.encoding,
+			Keystore:        obj.keystore,
 		},
 		// An algorithm has no format or encoding.
 		{CryptoAssetInfo: keyAlgorithm},
@@ -154,6 +153,7 @@ func describeEncryptedPrivateKey(obj object) ([]ftypes.CryptoAsset, error) {
 		CryptoAssetInfo: key,
 		Format:          obj.keyFormat,
 		Encoding:        obj.encoding,
+		Keystore:        obj.keystore,
 	}}, nil
 }
 

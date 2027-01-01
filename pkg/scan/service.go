@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/samber/lo"
 	"golang.org/x/xerrors"
@@ -117,7 +119,7 @@ func (s Service) ScanArtifact(ctx context.Context, options types.ScanOptions) (t
 			Author:    artifactInfo.RepoMetadata.Author,
 			Committer: artifactInfo.RepoMetadata.Committer,
 		},
-		Results: scanResponse.Results,
+		Results: warnUnchecked(scanResponse, artifactInfo, options),
 		BOM:     artifactInfo.BOM,
 	}
 
@@ -125,6 +127,38 @@ func (s Service) ScanArtifact(ctx context.Context, options types.ScanOptions) (t
 	fingerprint.Fill(&r)
 
 	return r, nil
+}
+
+// uncheckedAIX is why there can't be vulnerabilities in the result for the packages of an AIX system.
+const uncheckedAIX = "There are no advisories for AIX. " +
+	"AIX filesets and RPM packages of the AIX Toolbox were NOT checked for vulnerabilities."
+
+// warnUnchecked makes sure that the result for an OS without advisories doesn't look like a clean one.
+// This is not up to the backend, which can be a server that knows nothing about such an OS.
+func warnUnchecked(resp types.ScanResponse, artifactInfo artifact.Reference, options types.ScanOptions) types.Results {
+	results := resp.Results
+
+	// An image for AIX doesn't need to contain the software database that AIX is detected by.
+	isAIX := resp.OS.Family == ftypes.AIX ||
+		(!resp.OS.Detected() && artifactInfo.ImageMetadata.ConfigFile.OS == string(ftypes.AIX))
+	if !isAIX || !options.Scanners.Enabled(types.VulnerabilityScanner) || !slices.Contains(options.PkgTypes, types.PkgTypeOS) {
+		return results
+	}
+	log.Warn(uncheckedAIX, log.String("target", artifactInfo.Name), log.String("version", resp.OS.Name))
+
+	_, i, found := lo.FindIndexOf(results, func(r types.Result) bool {
+		return r.Class == types.ClassOSPkg
+	})
+	if !found {
+		i = 0
+		results = slices.Insert(results, i, types.Result{
+			Target: fmt.Sprintf("%s (%s)", artifactInfo.Name, strings.TrimSpace(fmt.Sprintf("%s %s", ftypes.AIX, resp.OS.Name))),
+			Class:  types.ClassOSPkg,
+			Type:   ftypes.AIX,
+		})
+	}
+	results[i].Warnings = append(results[i].Warnings, uncheckedAIX)
+	return results
 }
 
 // generateArtifactID generates a unique ID for the artifact based on its type
