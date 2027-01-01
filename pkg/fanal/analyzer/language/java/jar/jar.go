@@ -2,6 +2,7 @@ package jar
 
 import (
 	"context"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -57,9 +58,19 @@ func (a *javaLibraryAnalyzer) PostAnalyze(ctx context.Context, input analyzer.Po
 		return nil, nil
 	}
 
+	// Errors on a JAR file are only logged at the debug level, and the file is skipped.
+	// If it is the Java DB that fails, e.g. because it is locked, it is not about the file,
+	// and the result would lack packages without notice.
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	dbClient := &strictClient{
+		Client: client,
+		fail:   cancel,
+	}
+
 	// It will be called on each JAR file
 	onFile := func(path string, info fs.FileInfo, r xio.ReadSeekerAt) (*types.Application, error) {
-		p := jar.NewParser(client, jar.WithSize(info.Size()), jar.WithFilePath(path),
+		p := jar.NewParser(dbClient, jar.WithSize(info.Size()), jar.WithFilePath(path),
 			jar.WithChecksum(input.Options.FileChecksum),
 			jar.WithLicenseClassifierConfidenceLevel(a.licenseClassifierConfidenceLevel))
 		// The jar parser calculates a per-file digest for every (possibly nested)
@@ -77,7 +88,11 @@ func (a *javaLibraryAnalyzer) PostAnalyze(ctx context.Context, input analyzer.Po
 		return nil
 	}
 
-	if err = parallel.WalkDir(ctx, input.FS, ".", a.parallel, onFile, onResult); err != nil {
+	err = parallel.WalkDir(ctx, input.FS, ".", a.parallel, onFile, onResult)
+	if cause := context.Cause(ctx); cause != nil {
+		return nil, xerrors.Errorf("unable to identify JAR files: %w", cause)
+	}
+	if err != nil {
 		return nil, xerrors.Errorf("walk dir error: %w", err)
 	}
 
@@ -102,4 +117,32 @@ func (a *javaLibraryAnalyzer) Type() analyzer.Type {
 
 func (a *javaLibraryAnalyzer) Version() int {
 	return version
+}
+
+// strictClient reports failed queries to the Java DB, which are not the same as queries without a result.
+type strictClient struct {
+	jar.Client
+	fail context.CancelCauseFunc
+}
+
+func (c *strictClient) Exists(groupID, artifactID string) (bool, error) {
+	ok, err := c.Client.Exists(groupID, artifactID)
+	return ok, c.check(err)
+}
+
+func (c *strictClient) SearchBySHA1(sha1 string) (jar.Properties, error) {
+	props, err := c.Client.SearchBySHA1(sha1)
+	return props, c.check(err)
+}
+
+func (c *strictClient) SearchByArtifactID(artifactID, version string) (string, error) {
+	groupID, err := c.Client.SearchByArtifactID(artifactID, version)
+	return groupID, c.check(err)
+}
+
+func (c *strictClient) check(err error) error {
+	if err != nil && !errors.Is(err, jar.ArtifactNotFoundErr) {
+		c.fail(xerrors.Errorf("Java DB error: %w", err))
+	}
+	return err
 }
