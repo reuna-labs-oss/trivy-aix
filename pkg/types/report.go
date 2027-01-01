@@ -182,6 +182,10 @@ type Result struct {
 	CryptoFindings    []CryptoFinding            `json:"CryptoFindings,omitempty"`
 	CustomResources   []ftypes.CustomResource    `json:"CustomResources,omitempty"`
 
+	// Warnings say what the result does not cover, so that it isn't taken for a clean one,
+	// e.g. when there are no advisories for the packages.
+	Warnings []string `json:"Warnings,omitempty"`
+
 	// ModifiedFindings holds a list of findings that have been modified from their original state.
 	// This can include vulnerabilities that have been marked as ignored, not affected, or have had
 	// their severity adjusted. It's still in an experimental stage and may change in the future.
@@ -191,7 +195,7 @@ type Result struct {
 func (r *Result) IsEmpty() bool {
 	return len(r.Packages) == 0 && len(r.Vulnerabilities) == 0 && len(r.Misconfigurations) == 0 &&
 		len(r.Secrets) == 0 && len(r.Licenses) == 0 && len(r.CryptoAssets) == 0 &&
-		len(r.CryptoFindings) == 0 && len(r.CustomResources) == 0 && len(r.ModifiedFindings) == 0
+		len(r.CryptoFindings) == 0 && len(r.CustomResources) == 0 && len(r.ModifiedFindings) == 0 && len(r.Warnings) == 0
 }
 
 type MisconfSummary struct {

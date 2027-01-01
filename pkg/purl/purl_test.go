@@ -66,6 +66,57 @@ func TestNewPackageURL(t *testing.T) {
 			},
 		},
 		{
+			name: "AIX fileset",
+			typ:  ftypes.AIX,
+			pkg: ftypes.Package{
+				Name:    "bos.rte",
+				Version: "7.2.4.1",
+			},
+			metadata: types.Metadata{
+				OS: &ftypes.OS{
+					Family: ftypes.AIX,
+					Name:   "7.2.4.1",
+				},
+			},
+			want: &purl.PackageURL{
+				Type:    "aix",
+				Name:    "bos.rte",
+				Version: "7.2.4.1",
+			},
+		},
+		{
+			name: "AIX Toolbox package",
+			typ:  ftypes.AIX,
+			pkg: ftypes.Package{
+				Name:    "curl",
+				Version: "8.9.1",
+				Release: "1",
+				Arch:    "ppc",
+			},
+			metadata: types.Metadata{
+				OS: &ftypes.OS{
+					Family: ftypes.AIX,
+					Name:   "7.2.4.1",
+				},
+			},
+			want: &purl.PackageURL{
+				Type:      packageurl.TypeRPM,
+				Namespace: "aix",
+				Name:      "curl",
+				Version:   "8.9.1-1",
+				Qualifiers: packageurl.Qualifiers{
+					{
+						Key:   "arch",
+						Value: "ppc",
+					},
+					{
+						Key:   "distro",
+						Value: "aix-7.2.4.1",
+					},
+				},
+			},
+		},
+		{
 			name: "bun package",
 			typ:  ftypes.Bun,
 			pkg: ftypes.Package{

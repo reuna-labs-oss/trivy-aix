@@ -25,7 +25,7 @@ func init() {
 	analyzer.RegisterAnalyzer(newRPMPkgAnalyzer())
 }
 
-const version = 5
+const version = 6
 
 var (
 	requiredFiles = []string{
@@ -43,6 +43,11 @@ var (
 
 		// CoreOS
 		"usr/share/rpm/rpmdb.sqlite",
+
+		// AIX Toolbox
+		"opt/freeware/packages/Packages",
+		"opt/freeware/packages/Packages.db",
+		"opt/freeware/packages/rpmdb.sqlite",
 	}
 
 	errUnexpectedNameFormat = xerrors.New("unexpected name format")
